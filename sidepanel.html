@@ -23,7 +23,7 @@
     <label for="provider">Provider</label>
     <select id="provider">
       <option value="ollama">Ollama (Local)</option>
-      <option value="opencode">OpenCode</option>
+      <option value="opencode">OpenCode (Service)</option>
     </select>
   </div>
 
@@ -42,12 +42,8 @@
   <!-- OpenCode Config -->
   <div id="opencode-config" class="hidden">
     <div class="input-group">
-      <label for="opencode-url">Base URL</label>
-      <input type="text" id="opencode-url" value="https://api.opencode.ai/v1">
-    </div>
-    <div class="input-group">
-      <label for="opencode-key">API Key</label>
-      <input type="password" id="opencode-key" placeholder="sk-...">
+      <label for="opencode-url">Service URL</label>
+      <input type="text" id="opencode-url" placeholder="e.g. http://localhost:xxxx/v1">
     </div>
     <div class="input-group">
       <label for="opencode-model">Model Name</label>

@@ -80,7 +80,11 @@ async function runAgentLoop(tabId) {
     }
   } catch (err) {
     console.error("Loop error:", err);
-    chrome.runtime.sendMessage({ type: "LOG", text: `ERROR: ${err.message}` }).catch(() => {});
+    let userFriendlyError = err.message;
+    if (err.message.includes("Receiving end does not exist")) {
+      userFriendlyError = "Could not connect to the page. Please REFRESH the current tab and try again.";
+    }
+    chrome.runtime.sendMessage({ type: "LOG", text: `ERROR: ${userFriendlyError}` }).catch(() => {});
     isRunning = false;
   } finally {
     isRunning = false;

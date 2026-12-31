@@ -5,7 +5,6 @@ const opencodeConfig = document.getElementById('opencode-config');
 const modelInput = document.getElementById('model-name');
 const urlInput = document.getElementById('ollama-url');
 const opencodeUrlInput = document.getElementById('opencode-url');
-const opencodeKeyInput = document.getElementById('opencode-key');
 const opencodeModelInput = document.getElementById('opencode-model');
 
 const goalInput = document.getElementById('goal');
@@ -32,7 +31,7 @@ function appendLog(message) {
 
 runBtn.addEventListener('click', () => {
   const provider = providerSelect.value;
-  let goal, model, url, apiKey;
+  let goal, model, url;
 
   if (provider === 'ollama') {
     goal = goalInput.value;
@@ -42,15 +41,10 @@ runBtn.addEventListener('click', () => {
     goal = goalInput.value;
     model = opencodeModelInput.value;
     url = opencodeUrlInput.value;
-    apiKey = opencodeKeyInput.value;
   }
 
   if (!goal) {
     appendLog("Error: Please enter a goal.");
-    return;
-  }
-  if (provider === 'opencode' && !apiKey) {
-    appendLog("Error: API Key is required for OpenCode.");
     return;
   }
 
@@ -65,8 +59,7 @@ runBtn.addEventListener('click', () => {
     provider,
     goal,
     model,
-    url,
-    apiKey
+    url
   }, (response) => {
     if (chrome.runtime.lastError || response?.error) {
         appendLog(`Error: ${response?.error || chrome.runtime.lastError.message}`);
