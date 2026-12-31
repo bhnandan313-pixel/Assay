@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Vision-Free Browser Agent",
+  "version": "1.0",
+  "description": "A browser agent powered by local Ollama.",
+  "permissions": ["activeTab", "scripting", "sidePanel", "storage", "tabs"],
+  "host_permissions": ["<all_urls>", "http://localhost:11434/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["cursor.js", "content.js"]
+    }
+  ],
+  "action": {}
+}
