@@ -1,0 +1,11 @@
+{
+  "opencode": {
+    "url": "https://api.opencode.ai/v1",
+    "apiKey": "YOUR_OPENCODE_API_KEY_HERE",
+    "model": "gpt-4o"
+  },
+  "ollama": {
+    "url": "http://localhost:11434/api/chat",
+    "model": "qwen2.5:7b"
+  }
+}

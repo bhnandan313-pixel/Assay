@@ -19,7 +19,8 @@ A lightweight, Manifest V3 Chrome Extension that acts as a vision-free browser a
    ```
 2. Open Chrome and navigate to `chrome://extensions/`.
 3. Enable **Developer mode**.
-4. Click **Load unpacked** and select the repository folder.
+4. Click **Load unpacked**.
+5. Select the repository folder.
 
 ## 🚀 Quick Start (Local Ollama)
 
@@ -30,11 +31,26 @@ A lightweight, Manifest V3 Chrome Extension that acts as a vision-free browser a
    ```
 2. **Configure Extension**:
    - Open the extension side panel.
-   - Ensure Provider is `Ollama (Local)`.
+   - Ensure Provider is set to `Ollama (Local)`.
    - Set Model (e.g., `qwen2.5:7b`).
+   - Set URL to `http://localhost:11434/api/chat`.
 3. **Run Agent**:
+   - Enter a goal and click **Run Agent**.
+
+## ☁️ Quick Start (OpenCode)
+
+1. **Configure Extension**:
+   - Open the extension side panel.
+   - Set Provider to `OpenCode`.
+   - Enter your **API Key**.
+   - Set Base URL to `https://api.opencode.ai/v1`.
+   - Set Model (e.g., `gpt-4o`).
+2. **Run Agent**:
    - Enter a goal and click **Run Agent**.
 
 ## 📋 Requirements
 - Google Chrome (Manifest V3 support)
 - Ollama (for local mode) or OpenCode API Key (for cloud mode).
+
+## 🧪 Testing Configuration
+A `test-config.json` is provided in the repository to help you visualize the configuration needed for both providers.
