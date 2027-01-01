@@ -270,6 +270,7 @@ function buildPlannerPrompt(goal, context, history, retryHint = "") {
     "3. Never report done until the page/action result actually confirms the goal succeeded (if type failed or LAST ACTION returned ok: false, fix it or try a different strategy instead of declaring done).",
     "4. If an element is covered by a cookie banner/modal/popup, dismiss the covering element first.",
     "5. Stop on sensitive actions (real purchases, deleting data, sending irreversible messages, entering passwords) unless explicitly instructed, returning done with a note asking the user to confirm/complete it.",
+    "6. Use press only for control/navigation keys (Enter, Tab, Escape, Backspace, Delete, Ctrl+A, Arrow*), never to type letters one by one.",
     "</SYSTEM_RULES>",
     "",
     "<GOAL>",

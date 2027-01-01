@@ -567,67 +567,89 @@ async function verifyValueContains(target, expected, { exact = false } = {}) {
 }
 
 async function insertRichText(target, text, clearFirst) {
-  const before = target.innerText || target.textContent || "";
-
   target.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
   target.click();
   target.focus();
-  await sleep(50);
+  await sleep(60);
+
+  let before = (target.innerText || target.textContent || "").trim();
+
+  if (clearFirst) {
+    const clearSel = window.getSelection();
+    if (clearSel) {
+      const clearRange = document.createRange();
+      clearRange.selectNodeContents(target);
+      clearSel.removeAllRanges();
+      clearSel.addRange(clearRange);
+    }
+    try {
+      document.execCommand("delete", false);
+    } catch {
+      // Continue and re-read before state
+    }
+    await sleep(60);
+    before = (target.innerText || target.textContent || "").trim();
+  }
 
   const selection = window.getSelection();
   if (selection) {
     const range = document.createRange();
     range.selectNodeContents(target);
-    if (!clearFirst) {
+    if (!clearFirst || before.length === 0) {
       range.collapse(false);
     }
     selection.removeAllRanges();
     selection.addRange(range);
   }
 
-  // Strategy A: execCommand("insertText") for Quill, ProseMirror, Lexical, Slate
+  const trimmedText = String(text ?? "").trim();
+  const probe = trimmedText.slice(0, 10);
+
+  // Strategy A: execCommand("insertText") — ignore boolean return value
   try {
     document.execCommand("insertText", false, text);
   } catch {
-    // Fall through to Strategy B
+    // Fall through after waiting
   }
 
-  const afterA = target.innerText || target.textContent || "";
-  const changedA = clearFirst
-    ? normalizeWhitespace(afterA).includes(normalizeWhitespace(text).slice(0, 10))
-    : afterA !== before;
-
-  // Strategy B: synthetic paste event if Strategy A did not insert text
-  if (!changedA && text) {
-    try {
-      const clipboardData = new DataTransfer();
-      clipboardData.setData("text/plain", text);
-      target.dispatchEvent(
-        new ClipboardEvent("paste", {
-          bubbles: true,
-          cancelable: true,
-          clipboardData
-        })
-      );
-    } catch {
-      // Fall through to Strategy C
-    }
+  await sleep(80);
+  const afterA = (target.innerText || target.textContent || "").trim();
+  if (!trimmedText || (probe && afterA.includes(probe)) || afterA.length > before.length) {
+    return;
   }
 
-  // Strategy C: final fallback if still empty
-  const afterB = target.innerText || target.textContent || "";
-  if (text && !normalizeWhitespace(afterB)) {
-    target.textContent = text;
+  // Strategy B: synthetic paste event only if afterA is completely unchanged
+  try {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", text);
     target.dispatchEvent(
-      new InputEvent("input", {
+      new ClipboardEvent("paste", {
         bubbles: true,
         cancelable: true,
-        inputType: "insertText",
-        data: text
+        clipboardData
       })
     );
-    target.dispatchEvent(new Event("change", { bubbles: true }));
+  } catch {
+    // Fall through after waiting
   }
+
+  await sleep(80);
+  const afterB = (target.innerText || target.textContent || "").trim();
+  if ((probe && afterB.includes(probe)) || afterB.length > before.length) {
+    return;
+  }
+
+  // Strategy C: final fallback using textContent + input/change events
+  target.textContent = text;
+  target.dispatchEvent(
+    new InputEvent("input", {
+      bubbles: true,
+      cancelable: true,
+      inputType: "insertText",
+      data: text
+    })
+  );
+  target.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
 function parseModifiers(modifiers) {
@@ -751,6 +773,19 @@ function getTabbableElements() {
 
 async function performPressKey(target, keyCombo) {
   const spec = parseKeyCombo(keyCombo);
+  if (
+    spec.key.length === 1 &&
+    spec.key !== " " &&
+    !spec.ctrlKey &&
+    !spec.altKey &&
+    !spec.metaKey
+  ) {
+    return {
+      ok: false,
+      error:
+        "Use 'type' or 'fill' to insert printable text; 'press' is for control keys like Enter, Tab, Escape, Backspace, Delete, or Ctrl+A."
+    };
+  }
   const eventInit = {
     key: spec.key,
     code: spec.code,
@@ -1098,6 +1133,8 @@ function handleGet(actionObj) {
   else if (prop === "value") {
     if (el instanceof HTMLInputElement && el.type === "password") {
       value = el.value ? "***" : "";
+    } else if (el.isContentEditable) {
+      value = (el.innerText || el.textContent || "").trim();
     } else {
       value = readEditableValue(el);
     }
@@ -1394,13 +1431,27 @@ async function executeAction(actionObj) {
         return { ok: false, error: `Text did not appear in ${target.tagName} after typing` };
       }
 
+      const trimmed = normalizeWhitespace(verify.current);
+      const expected = normalizeWhitespace(textValue);
+      if (clearFirst && expected.length > 0 && trimmed.length >= expected.length * 1.8) {
+        const firstIdx = trimmed.indexOf(expected);
+        const isDuplicated =
+          firstIdx !== -1 && trimmed.indexOf(expected, firstIdx + expected.length) !== -1;
+        if (isDuplicated) {
+          return {
+            ok: false,
+            error: `Text was duplicated (length=${trimmed.length}, expected=${expected.length}): ${trimmed.slice(0, 80)}`
+          };
+        }
+      }
+
       if (actionObj.submit === true || actionObj.pressEnter === true) {
         await performPressKey(target, "Enter");
       }
 
       return {
         ok: true,
-        detail: `${act === "fill" ? "Filled" : "Typed into"} ${target.tagName} (verified length=${verify.current.length})`
+        detail: `${act === "fill" ? "Filled" : "Typed into"} ${target.tagName} (length=${trimmed.length}, preview="${trimmed.slice(0, 60)}")`
       };
     }
 
@@ -1418,32 +1469,49 @@ async function executeAction(actionObj) {
 
       if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
         setNativeValue(target, "");
-      } else {
-        const selection = window.getSelection();
-        if (selection) {
-          const range = document.createRange();
-          range.selectNodeContents(target);
-          selection.removeAllRanges();
-          selection.addRange(range);
+        await safeCursor((c) => c._setStatus && c._setStatus(""));
+        const verify = await verifyValueContains(target, "", { exact: true });
+        if (!verify.ok) {
+          return { ok: false, error: `Element ${target.tagName} was not cleared.` };
         }
+        return { ok: true, detail: `Cleared ${target.tagName}` };
+      }
+
+      await sleep(50);
+      const selection = window.getSelection();
+      if (selection) {
+        const range = document.createRange();
+        range.selectNodeContents(target);
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      try {
+        document.execCommand("delete", false);
+      } catch {
+        // Retry with selectAll + delete below if still non-empty
+      }
+
+      await sleep(60);
+      let val = (target.innerText || target.textContent || "").trim();
+      if (val.length > 0) {
         try {
+          document.execCommand("selectAll", false);
           document.execCommand("delete", false);
         } catch {
-          target.textContent = "";
+          // Check val below
         }
-        if (normalizeWhitespace(target.innerText || target.textContent)) {
-          target.textContent = "";
-          target.dispatchEvent(new Event("input", { bubbles: true }));
-          target.dispatchEvent(new Event("change", { bubbles: true }));
-        }
+        await sleep(60);
+        val = (target.innerText || target.textContent || "").trim();
       }
 
       await safeCursor((c) => c._setStatus && c._setStatus(""));
-      const verify = await verifyValueContains(target, "", { exact: true });
-      if (!verify.ok) {
-        return { ok: false, error: `Element ${target.tagName} was not cleared.` };
+      if (val.length === 0) {
+        return { ok: true, detail: `Cleared ${target.tagName}` };
       }
-      return { ok: true, detail: `Cleared ${target.tagName}` };
+      return {
+        ok: false,
+        error: `Element ${target.tagName} was not cleared (remaining length=${val.length}).`
+      };
     }
 
     if (act === "select") {
