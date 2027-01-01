@@ -54,23 +54,26 @@ async function opencodeFetch(baseUrl, path, password, options = {}) {
 
   const text = await response.text();
   const trimmed = text.trim();
+  const snippet = text.replace(/\s+/g, " ").trim().slice(0, 120);
   const isHtml = trimmed.startsWith("<");
 
   if (!response.ok) {
-    const snippet = isHtml
-      ? "HTML error page"
-      : trimmed.replace(/\s+/g, " ").slice(0, 200);
     const err = new Error(
       `HTTP ${response.status} ${response.statusText}${snippet ? `: ${snippet}` : ""}`
     );
     err.status = response.status;
     err.isHtml = isHtml;
+    err.bodySnippet = snippet;
     throw err;
   }
 
   if (isHtml) {
-    const err = new Error(`Endpoint ${path} returned HTML instead of JSON`);
+    const err = new Error(
+      `Endpoint ${path} returned HTML instead of JSON (HTTP ${response.status}): ${snippet}`
+    );
+    err.status = response.status;
     err.isHtml = true;
+    err.bodySnippet = snippet;
     throw err;
   }
 
@@ -78,7 +81,16 @@ async function opencodeFetch(baseUrl, path, password, options = {}) {
     return null;
   }
 
-  return JSON.parse(text);
+  try {
+    return JSON.parse(text);
+  } catch (parseErr) {
+    const err = new Error(
+      `Invalid JSON from ${path} (HTTP ${response.status}): ${snippet}`
+    );
+    err.status = response.status;
+    err.bodySnippet = snippet;
+    throw err;
+  }
 }
 
 async function testOpenCodeConnection(url, password) {
@@ -136,7 +148,7 @@ function normalizeModels(modelsRaw) {
   return [];
 }
 
-function normalizeV1Providers(data) {
+function normalizeProviders(data) {
   let rawList = [];
   let connectedSet = new Set();
   let defaults = {};
@@ -182,126 +194,35 @@ function normalizeV1Providers(data) {
   return { providers, defaults };
 }
 
-function buildProviderNameMap(providerData) {
-  const map = new Map();
-  let list = [];
-  if (Array.isArray(providerData)) {
-    list = providerData;
-  } else if (providerData && typeof providerData === "object") {
-    if (Array.isArray(providerData.providers)) {
-      list = providerData.providers;
-    } else if (Array.isArray(providerData.all)) {
-      list = providerData.all;
-    }
-  }
-  for (const item of list) {
-    if (item && typeof item === "object" && item.id) {
-      const id = String(item.id);
-      map.set(id, String(item.name || id));
-    }
-  }
-  return map;
-}
-
-function groupV2Models(modelData, providerNameMap) {
-  const list = Array.isArray(modelData)
-    ? modelData
-    : modelData && Array.isArray(modelData.models)
-      ? modelData.models
-      : null;
-
-  if (!list) {
-    return null;
-  }
-
-  const grouped = new Map();
-  for (const item of list) {
-    if (!item || typeof item !== "object" || !item.id || !item.providerID) {
-      continue;
-    }
-    const providerID = String(item.providerID);
-    if (!grouped.has(providerID)) {
-      grouped.set(providerID, {
-        id: providerID,
-        name: providerNameMap.get(providerID) || providerID,
-        models: []
-      });
-    }
-    grouped.get(providerID).models.push({
-      id: String(item.id),
-      name: String(item.name || item.id)
-    });
-  }
-
-  return Array.from(grouped.values()).filter((p) => p.models.length > 0);
-}
-
-async function tryFetchJson(url, path, password) {
-  try {
-    return await opencodeFetch(url, path, password, { method: "GET" });
-  } catch (err) {
-    if (isFallbackError(err)) {
-      return undefined;
-    }
-    throw err;
-  }
-}
-
 async function fetchModels(url, password) {
-  try {
-    // 1. Try OpenCode v2 endpoints first
-    const v2Providers = await tryFetchJson(url, "/api/provider", password);
-    const v2Models = await tryFetchJson(url, "/api/model", password);
+  const endpoints = ["/config/providers", "/provider", "/api/provider"];
+  const errors = [];
 
-    const providerNameMap = buildProviderNameMap(v2Providers);
-    const defaults =
-      v2Providers && v2Providers.default && typeof v2Providers.default === "object"
-        ? v2Providers.default
-        : {};
-
-    if (v2Models !== undefined) {
-      const grouped = groupV2Models(v2Models, providerNameMap);
-      if (grouped && grouped.length > 0) {
-        return { ok: true, providers: grouped, defaults };
-      }
-    }
-
-    if (v2Providers !== undefined) {
-      const normalizedV2 = normalizeV1Providers(v2Providers);
-      if (normalizedV2.providers.length > 0) {
-        return {
-          ok: true,
-          providers: normalizedV2.providers,
-          defaults: normalizedV2.defaults
-        };
-      }
-    }
-
-    // 2. Fall back to v1 endpoints
-    const v1Paths = ["/config/providers", "/provider"];
-    for (const path of v1Paths) {
-      const data = await tryFetchJson(url, path, password);
-      if (data === undefined) {
-        continue;
-      }
-      const normalized = normalizeV1Providers(data);
+  for (const path of endpoints) {
+    try {
+      const data = await opencodeFetch(url, path, password, { method: "GET" });
+      const normalized = normalizeProviders(data);
       return {
         ok: true,
         providers: normalized.providers,
         defaults: normalized.defaults
       };
+    } catch (err) {
+      const statusLabel = err && err.status ? `HTTP ${err.status}` : "ERR";
+      const snippet =
+        err && err.bodySnippet
+          ? err.bodySnippet
+          : err && err.message
+            ? err.message.slice(0, 120)
+            : String(err).slice(0, 120);
+      errors.push(`${path} -> ${statusLabel}: ${snippet}`);
     }
-
-    return {
-      ok: false,
-      error: "No supported OpenCode provider/model endpoint returned JSON."
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err && err.message ? err.message : String(err)
-    };
   }
+
+  return {
+    ok: false,
+    error: errors.join(" | ")
+  };
 }
 
 function buildPlannerPrompt(goal, snapshot, history, retryHint = "") {
@@ -471,20 +392,20 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
 
 async function createSession(baseUrl, password) {
   try {
-    const sessionData = await opencodeFetch(baseUrl, "/api/session", password, {
-      method: "POST",
-      body: JSON.stringify({})
-    });
-    return { sessionPath: "/api/session", sessionData };
-  } catch (err) {
-    if (!isFallbackError(err)) {
-      throw err;
-    }
     const sessionData = await opencodeFetch(baseUrl, "/session", password, {
       method: "POST",
       body: JSON.stringify({})
     });
     return { sessionPath: "/session", sessionData };
+  } catch (err) {
+    if (!isFallbackError(err)) {
+      throw err;
+    }
+    const sessionData = await opencodeFetch(baseUrl, "/api/session", password, {
+      method: "POST",
+      body: JSON.stringify({})
+    });
+    return { sessionPath: "/api/session", sessionData };
   }
 }
 
@@ -499,11 +420,17 @@ async function runAgentLoop(tabId, goal, baseUrl, password, model) {
     }
     sendLogToPanel(`Creating OpenCode session at ${normalizeBaseUrl(baseUrl)}...`);
     const { sessionPath, sessionData } = await createSession(baseUrl, password);
-    if (!sessionData || !sessionData.id) {
-      throw new Error(`OpenCode ${sessionPath} response did not include a session id.`);
+    const sessionId =
+      sessionData &&
+      (sessionData.id ||
+        sessionData.sessionID ||
+        (sessionData.session && sessionData.session.id));
+    if (!sessionId) {
+      const raw = JSON.stringify(sessionData).slice(0, 200);
+      throw new Error(`OpenCode ${sessionPath} response missing session id: ${raw}`);
     }
 
-    currentSessionId = sessionData.id;
+    currentSessionId = sessionId;
     sendLogToPanel(`Session ready (${sessionPath}): ${currentSessionId}`, "ok");
 
     for (let step = 1; step <= MAX_STEPS && isRunning; step += 1) {
