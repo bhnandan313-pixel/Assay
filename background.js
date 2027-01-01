@@ -316,16 +316,24 @@ async function pollForAssistantReply(
 ) {
   const deadline = Date.now() + timeoutMs;
   const messagePath = `/api/session/${encodeURIComponent(sessionId)}/message`;
+  let lastPollResponse = null;
 
-  while (Date.now() < deadline && isRunning) {
+  sendLogToPanel("Waiting for model reply...");
+
+  while (Date.now() < deadline) {
+    if (!isRunning) {
+      break;
+    }
+
     await sleep(1000);
     if (!isRunning) {
-      throw new Error("Agent stopped while waiting for OpenCode reply.");
+      break;
     }
 
     const res = await opencodeFetch(baseUrl, messagePath, password, {
       method: "GET"
     });
+    lastPollResponse = res;
     const messages = getMessageList(res);
 
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -345,7 +353,13 @@ async function pollForAssistantReply(
     }
   }
 
-  throw new Error("Timed out waiting for assistant reply from OpenCode.");
+  if (!isRunning) {
+    return null;
+  }
+
+  const snippet = JSON.stringify(lastPollResponse).slice(0, 200);
+  sendLogToPanel(`Polling timed out (30s). Last /message response: ${snippet}`, "error");
+  throw new Error(`Timed out waiting for assistant reply. Last /message response: ${snippet}`);
 }
 
 function parseDecisionJson(rawText) {
@@ -379,7 +393,8 @@ async function requestNextAction(
   password,
   goal,
   snapshot,
-  history
+  history,
+  step
 ) {
   const encodedId = encodeURIComponent(sessionId);
 
@@ -403,6 +418,12 @@ async function requestNextAction(
       prevCount = 0;
     }
 
+    sendLogToPanel(
+      retryHint
+        ? `Step ${step}: Retrying prompt with JSON formatting hint...`
+        : `Step ${step}: Sending prompt to OpenCode...`
+    );
+
     const promptRes = await opencodeFetch(
       baseUrl,
       `/api/session/${encodedId}/prompt`,
@@ -418,23 +439,33 @@ async function requestNextAction(
       ? directText
       : await pollForAssistantReply(baseUrl, sessionId, password, seenIds, prevCount, 30000);
 
-    return parseDecisionJson(rawText);
+    if (rawText === null) {
+      return null;
+    }
+
+    return rawText;
   };
 
+  const firstRaw = await sendPrompt();
+  if (firstRaw === null || !isRunning) {
+    return null;
+  }
+
   try {
-    return await sendPrompt();
+    return parseDecisionJson(firstRaw);
   } catch (firstErr) {
-    if (!isRunning) {
-      throw firstErr;
-    }
     sendLogToPanel(
       `Invalid planner JSON (${firstErr.message}). Retrying once with formatting hint...`,
       "error"
     );
+    const retryRaw = await sendPrompt(
+      'Your previous reply was not valid action JSON. Return ONLY one raw JSON object with "action" set to one of: click, type, scroll, navigate, done.'
+    );
+    if (retryRaw === null || !isRunning) {
+      return null;
+    }
     try {
-      return await sendPrompt(
-        'Your previous reply was not valid action JSON. Return ONLY one raw JSON object with "action" set to one of: click, type, scroll, navigate, done.'
-      );
+      return parseDecisionJson(retryRaw);
     } catch (retryErr) {
       throw new Error(`Failed to parse planner decision after retry: ${retryErr.message}`);
     }
@@ -496,8 +527,10 @@ async function setSessionModel(baseUrl, sessionId, password, model) {
       {
         method: "POST",
         body: JSON.stringify({
-          providerID: model.providerID,
-          modelID: model.modelID
+          model: {
+            providerID: model.providerID,
+            modelID: model.modelID
+          }
         })
       }
     );
@@ -526,6 +559,7 @@ async function runAgentLoop(tabId, goal, baseUrl, password, model) {
     await setSessionModel(baseUrl, currentSessionId, password, model);
 
     for (let step = 1; step <= MAX_STEPS && isRunning; step += 1) {
+      sendLogToPanel(`Step ${step}: Scanning page...`);
       const scanRes = await chrome.tabs.sendMessage(tabId, { type: "SCAN_PAGE" });
       if (!isRunning) break;
 
@@ -535,15 +569,21 @@ async function runAgentLoop(tabId, goal, baseUrl, password, model) {
         );
       }
 
+      const elementCount = (scanRes.report.match(/^\[\d+\]/gm) || []).length;
+      sendLogToPanel(
+        `Step ${step}: Found ${elementCount} interactive element${elementCount === 1 ? "" : "s"}.`
+      );
+
       const decision = await requestNextAction(
         baseUrl,
         currentSessionId,
         password,
         goal,
         scanRes.report,
-        history
+        history,
+        step
       );
-      if (!isRunning) break;
+      if (!decision || !isRunning) break;
 
       const reason =
         decision.action === "done"
