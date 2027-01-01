@@ -47,6 +47,40 @@ const VALID_ACTIONS = new Set([
 
 let isRunning = false;
 let currentSessionId = null;
+let activeTargetTabId = null;
+let activeTouchedFrameIds = new Set([0]);
+
+async function hideCursorEverywhere(tabId, touchedFrames = activeTouchedFrameIds) {
+  if (typeof tabId !== "number") return;
+  const frameIds = new Set([0]);
+  if (touchedFrames) {
+    for (const fid of touchedFrames) {
+      if (typeof fid === "number") frameIds.add(fid);
+    }
+  }
+  try {
+    if (chrome.webNavigation && typeof chrome.webNavigation.getAllFrames === "function") {
+      const frames = await chrome.webNavigation.getAllFrames({ tabId });
+      if (Array.isArray(frames)) {
+        for (const f of frames) {
+          if (f && typeof f.frameId === "number") frameIds.add(f.frameId);
+        }
+      }
+    }
+  } catch {
+    // Tab may be closed or restricted
+  }
+
+  const tasks = [];
+  for (const fid of frameIds) {
+    tasks.push(
+      chrome.tabs
+        .sendMessage(tabId, { type: "HIDE_CURSOR" }, { frameId: fid })
+        .catch(() => {})
+    );
+  }
+  await Promise.allSettled(tasks);
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -1031,9 +1065,13 @@ async function scanAllFrames(tabId, fallbackUrl) {
   };
 }
 
-async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
+async function runAgentLoop(initialTabId, goal, baseUrl, password, model, maxStepsInput) {
   isRunning = true;
   let targetTabId = initialTabId;
+  activeTargetTabId = initialTabId;
+  const maxSteps = Math.min(50, Math.max(1, Number(maxStepsInput) || MAX_STEPS));
+  const touchedFrameIds = new Set([0]);
+  activeTouchedFrameIds = touchedFrameIds;
   let activeFrameId = 0;
   let frameElementMap = new Map();
   let lastRespondedFrameIds = [0];
@@ -1042,7 +1080,7 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
   let lastFailedKey = "";
   let consecutiveFailCount = 0;
 
-  sendToPanel({ type: "AGENT_STATE", running: true });
+  sendToPanel({ type: "AGENT_STATE", running: true, maxSteps });
 
   try {
     if (!model || !model.providerID || !model.modelID) {
@@ -1061,7 +1099,7 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
 
     let stopReason = "max_steps";
 
-    for (let step = 1; step <= MAX_STEPS; step += 1) {
+    for (let step = 1; step <= maxSteps; step += 1) {
       if (!isRunning) {
         stopReason = "stopped";
         break;
@@ -1110,6 +1148,9 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
 
         frameElementMap = scanAgg.frameElementMap;
         lastRespondedFrameIds = scanAgg.respondedFrames.map((f) => f.frameId);
+        for (const fid of lastRespondedFrameIds) {
+          touchedFrameIds.add(fid);
+        }
         if (lastRespondedFrameIds.length > 0 && !lastRespondedFrameIds.includes(activeFrameId)) {
           activeFrameId = scanAgg.bestFrameId;
         }
@@ -1238,8 +1279,11 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
           }
         }
         if (!execRes) {
+          const oldTabId = targetTabId;
+          await hideCursorEverywhere(oldTabId, touchedFrameIds);
           const newTab = await chrome.tabs.create(createOpts);
           targetTabId = newTab.id;
+          activeTargetTabId = targetTabId;
           activeFrameId = 0;
           if (createOpts.url) {
             await waitForTabComplete(targetTabId, 12000);
@@ -1251,8 +1295,12 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
         if (!Number.isFinite(nextTabId)) {
           execRes = { ok: false, error: "switch_tab requires a numeric tabId." };
         } else {
+          if (nextTabId !== targetTabId) {
+            await hideCursorEverywhere(targetTabId, touchedFrameIds);
+          }
           await chrome.tabs.update(nextTabId, { active: true });
           targetTabId = nextTabId;
+          activeTargetTabId = targetTabId;
           activeFrameId = 0;
           execRes = { ok: true, detail: `Switched to tab [${targetTabId}]` };
         }
@@ -1451,7 +1499,7 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
     }
 
     if (stopReason === "max_steps") {
-      sendLogToPanel(`Max steps (${MAX_STEPS}) reached. Stopping.`, "info");
+      sendLogToPanel(`Max steps (${maxSteps}) reached. Stopping.`, "info");
     }
   } catch (err) {
     let message = err && err.message ? err.message : String(err);
@@ -1461,8 +1509,10 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
     console.error("Agent loop error:", err);
     sendLogToPanel(`Error: ${message}`, "error");
   } finally {
+    await hideCursorEverywhere(targetTabId, touchedFrameIds);
     isRunning = false;
     currentSessionId = null;
+    activeTargetTabId = null;
     sendToPanel({ type: "AGENT_STATE", running: false });
   }
 }
@@ -1515,7 +1565,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       sendResponse({ ok: true });
-      runAgentLoop(activeTab.id, goal, url, password, model);
+      runAgentLoop(activeTab.id, goal, url, password, model, message.maxSteps);
     });
     return true;
   }
@@ -1523,6 +1573,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "STOP_AGENT") {
     console.log("STOP_AGENT received");
     isRunning = false;
+    if (typeof activeTargetTabId === "number") {
+      hideCursorEverywhere(activeTargetTabId, activeTouchedFrameIds).catch(() => {});
+    }
     sendLogToPanel("Stop requested. Halting agent after current operation...");
     sendResponse({ ok: true });
     return false;

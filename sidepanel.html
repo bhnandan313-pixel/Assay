@@ -2,207 +2,1005 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Vision-Free Browser Agent</title>
+  <title>OpenCode Agent</title>
   <style>
+    :root {
+      --bg-app: #0b0e14;
+      --bg-card: #121722;
+      --bg-card-hover: #171e2c;
+      --bg-input: #0d1119;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.14);
+      --text-primary: #eef2ff;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --accent-indigo: #6366f1;
+      --accent-cyan: #22d3ee;
+      --accent-grad: linear-gradient(135deg, #6366f1 0%, #22d3ee 100%);
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --err: #f43f5e;
+      --focus-ring: 0 0 0 2px rgba(99, 102, 241, 0.35);
+      --radius-card: 12px;
+      --radius-ctrl: 8px;
+      --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
     * {
       box-sizing: border-box;
     }
 
+    html,
     body {
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       margin: 0;
-      padding: 14px;
+      padding: 0;
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      background-color: var(--bg-app);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
       display: flex;
       flex-direction: column;
-      gap: 12px;
-      height: 100vh;
-      color: #1f2937;
-      background-color: #f9fafb;
     }
 
-    h1 {
-      margin: 0;
-      font-size: 1rem;
-      font-weight: 700;
-      color: #111827;
+    /* Custom thin dark scrollbar */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(148, 163, 184, 0.22);
+      border-radius: 999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(148, 163, 184, 0.38);
     }
 
-    .input-group {
+    /* Header */
+    .app-header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      background: rgba(11, 14, 20, 0.92);
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(8px);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .brand-icon {
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      background: var(--accent-grad);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      box-shadow: 0 2px 10px rgba(99, 102, 241, 0.35);
+    }
+
+    .brand-title {
+      font-size: 13px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(148, 163, 184, 0.12);
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--text-muted);
+    }
+
+    .status-pill.running {
+      background: rgba(99, 102, 241, 0.16);
+      color: #c7d2fe;
+      border-color: rgba(99, 102, 241, 0.35);
+    }
+    .status-pill.running .status-dot {
+      background: var(--accent-cyan);
+      animation: pulse-dot 1.2s ease-in-out infinite;
+    }
+
+    .status-pill.done {
+      background: rgba(16, 185, 129, 0.14);
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.3);
+    }
+    .status-pill.done .status-dot {
+      background: var(--ok);
+    }
+
+    .status-pill.stopped {
+      background: rgba(245, 158, 11, 0.14);
+      color: #fcd34d;
+      border-color: rgba(245, 158, 11, 0.3);
+    }
+    .status-pill.stopped .status-dot {
+      background: var(--warn);
+    }
+
+    .status-pill.error {
+      background: rgba(244, 63, 94, 0.14);
+      color: #fda4af;
+      border-color: rgba(244, 63, 94, 0.3);
+    }
+    .status-pill.error .status-dot {
+      background: var(--err);
+    }
+
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.8); }
+    }
+
+    .icon-btn {
+      position: relative;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      display: grid;
+      place-items: center;
+      border-radius: var(--radius-ctrl);
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-secondary);
+      cursor: pointer;
+      transition: background 150ms ease, color 150ms ease, border-color 150ms ease;
+    }
+
+    .icon-btn:hover {
+      background: var(--bg-card-hover);
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+
+    .icon-btn:focus-visible {
+      outline: none;
+      box-shadow: var(--focus-ring);
+    }
+
+    .conn-dot {
+      position: absolute;
+      top: 4px;
+      right: 4px;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      border: 1px solid var(--bg-card);
+    }
+    .conn-dot.ok { background: var(--ok); }
+    .conn-dot.err { background: var(--err); }
+
+    /* Main scroll container */
+    .main-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 10px 12px 8px;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-card);
+    }
+
+    /* Active Model Chip (shown when drawer collapsed) */
+    .model-chip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      padding: 7px 10px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      cursor: pointer;
+      transition: background 150ms ease, border-color 150ms ease;
+    }
+
+    .model-chip:hover {
+      background: var(--bg-card-hover);
+      border-color: var(--border-strong);
+    }
+
+    .model-chip-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .model-chip-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ok);
+      flex-shrink: 0;
+    }
+    .model-chip-dot.err { background: var(--err); }
+    .model-chip-dot.idle { background: var(--text-muted); }
+
+    .model-chip-name {
+      color: var(--text-primary);
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .model-chip-action {
+      color: var(--text-muted);
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+
+    /* Connection & Model Drawer */
+    .drawer {
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .field {
       display: flex;
       flex-direction: column;
       gap: 4px;
     }
 
-    label {
-      font-size: 0.8rem;
+    .field label {
+      font-size: 11px;
       font-weight: 600;
-      color: #374151;
+      color: var(--text-secondary);
+      letter-spacing: 0.01em;
     }
 
-    input,
-    textarea,
-    select {
+    input[type="text"],
+    input[type="password"],
+    select,
+    textarea {
       width: 100%;
-      padding: 8px 10px;
-      border: 1px solid #d1d5db;
-      border-radius: 6px;
-      font-size: 0.875rem;
-      font-family: inherit;
-      background-color: #ffffff;
-      color: #111827;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-ctrl);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      padding: 7px 10px;
+      transition: border-color 150ms ease, box-shadow 150ms ease;
+    }
+
+    input::placeholder,
+    textarea::placeholder {
+      color: var(--text-muted);
     }
 
     input:focus,
-    textarea:focus,
-    select:focus {
+    select:focus,
+    textarea:focus {
       outline: none;
-      border-color: #2563eb;
-      box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
+      border-color: rgba(99, 102, 241, 0.65);
+      box-shadow: var(--focus-ring);
     }
 
-    .model-row {
+    .password-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .password-wrap input {
+      padding-right: 32px;
+    }
+
+    .pw-toggle {
+      position: absolute;
+      right: 4px;
+      width: 24px;
+      height: 24px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text-muted);
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+    }
+
+    .pw-toggle:hover {
+      color: var(--text-primary);
+      background: rgba(255, 255, 255, 0.06);
+    }
+
+    .row-inline {
       display: flex;
       gap: 6px;
-      align-items: stretch;
+      align-items: center;
     }
 
-    #modelSelect {
+    .row-inline select {
       flex: 1;
       min-width: 0;
     }
 
-    #refresh-models-btn {
-      flex: 0 0 auto;
-      white-space: nowrap;
-      background-color: #4b5563;
-      padding: 8px 10px;
-    }
-
-    textarea {
-      min-height: 84px;
-      resize: vertical;
-    }
-
-    .actions {
-      display: flex;
-      gap: 8px;
-    }
-
-    button {
-      flex: 1;
-      padding: 9px 10px;
-      border: none;
-      border-radius: 6px;
-      font-size: 0.82rem;
-      font-weight: 600;
+    .btn-secondary {
+      padding: 7px 10px;
+      border-radius: var(--radius-ctrl);
+      border: 1px solid var(--border-strong);
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 550;
       cursor: pointer;
-      color: #ffffff;
-      transition: opacity 0.15s ease;
+      white-space: nowrap;
+      transition: background 150ms ease, border-color 150ms ease, opacity 150ms ease;
     }
 
-    button:hover:not(:disabled) {
-      opacity: 0.92;
+    .btn-secondary:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.09);
+      border-color: rgba(255, 255, 255, 0.22);
     }
 
-    button:disabled {
-      opacity: 0.55;
+    .btn-secondary:disabled {
+      opacity: 0.5;
       cursor: not-allowed;
     }
 
-    #test-btn {
-      background-color: #2563eb;
+    .hidden {
+      display: none !important;
     }
 
-    #run-btn {
-      background-color: #16a34a;
+    /* Goal Composer Card */
+    .composer {
+      position: relative;
+      overflow: hidden;
+      padding: 10px 10px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
     }
 
-    #stop-btn {
-      background-color: #dc2626;
+    .shimmer-bar {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background: linear-gradient(
+        90deg,
+        transparent 0%,
+        var(--accent-indigo) 30%,
+        var(--accent-cyan) 60%,
+        transparent 100%
+      );
+      background-size: 200% 100%;
+      animation: shimmer 1.4s linear infinite;
+      opacity: 0;
+      transition: opacity 200ms ease;
+      pointer-events: none;
     }
 
-    .log-section {
+    .composer.running .shimmer-bar {
+      opacity: 1;
+    }
+
+    @keyframes shimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+
+    #goal {
+      min-height: 64px;
+      max-height: 132px;
+      resize: none;
+      overflow-y: auto;
+      background: transparent;
+      border: none;
+      padding: 2px;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    #goal:focus {
+      box-shadow: none;
+    }
+
+    .composer-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 6px;
+      border-top: 1px solid var(--border);
+    }
+
+    .composer-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .steps-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .steps-badge input {
+      width: 34px;
+      padding: 1px 2px;
+      border: none;
+      background: transparent;
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      text-align: center;
+    }
+
+    .steps-badge input:focus {
+      box-shadow: none;
+    }
+
+    .kbd-hint {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      white-space: nowrap;
+    }
+
+    .btn-primary,
+    .btn-stop {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      border: none;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: transform 120ms ease, opacity 150ms ease, box-shadow 150ms ease;
+    }
+
+    .btn-primary {
+      background: var(--accent-grad);
+      color: #ffffff;
+      box-shadow: 0 2px 12px rgba(99, 102, 241, 0.32);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      opacity: 0.94;
+      transform: translateY(-0.5px);
+    }
+
+    .btn-stop {
+      background: rgba(244, 63, 94, 0.16);
+      color: #fda4af;
+      border: 1px solid rgba(244, 63, 94, 0.38);
+    }
+
+    .btn-stop:hover:not(:disabled) {
+      background: rgba(244, 63, 94, 0.25);
+    }
+
+    .btn-primary:disabled,
+    .btn-stop:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+      transform: none;
+    }
+
+    /* Activity Feed */
+    .feed-card {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .feed-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .segmented {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 8px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+    }
+
+    .seg-btn {
+      padding: 3px 10px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 550;
+      cursor: pointer;
+      transition: background 150ms ease, color 150ms ease;
+    }
+
+    .seg-btn.active {
+      background: rgba(255, 255, 255, 0.1);
+      color: var(--text-primary);
+    }
+
+    .feed-tools {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .feed-tools .icon-btn {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      background: transparent;
+      border-color: transparent;
+    }
+
+    .feed-tools .icon-btn:hover {
+      background: rgba(255, 255, 255, 0.07);
+      border-color: var(--border);
+    }
+
+    .feed-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 8px;
+    }
+
+    /* Steps View */
+    #steps-view {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .empty-state {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      padding: 26px 14px 16px;
+      gap: 10px;
+    }
+
+    .empty-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: rgba(99, 102, 241, 0.12);
+      border: 1px solid rgba(99, 102, 241, 0.25);
+      color: #a5b4fc;
+      display: grid;
+      place-items: center;
+    }
+
+    .empty-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .empty-sub {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      max-width: 240px;
+    }
+
+    .starter-chips {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 6px;
+      margin-top: 4px;
+    }
+
+    .starter-chip {
+      padding: 5px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.03);
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 11px;
+      cursor: pointer;
+      transition: background 150ms ease, color 150ms ease, border-color 150ms ease;
+    }
+
+    .starter-chip:hover {
+      background: rgba(99, 102, 241, 0.14);
+      border-color: rgba(99, 102, 241, 0.35);
+      color: var(--text-primary);
+    }
+
+    .step-card {
+      padding: 8px 10px;
+      border-radius: 9px;
+      background: rgba(255, 255, 255, 0.025);
+      border: 1px solid var(--border);
       display: flex;
       flex-direction: column;
       gap: 4px;
-      flex: 1;
-      min-height: 140px;
     }
 
-    #step-log {
-      flex: 1;
-      border: 1px solid #d1d5db;
-      border-radius: 6px;
-      padding: 8px 10px;
-      overflow-y: auto;
-      background-color: #ffffff;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 0.78rem;
-      line-height: 1.45;
-      white-space: pre-wrap;
+    .step-top {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .step-num {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+      background: rgba(255, 255, 255, 0.05);
+      padding: 1px 5px;
+      border-radius: 5px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .action-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      padding: 1px 6px;
+      border-radius: 5px;
+      text-transform: uppercase;
+      background: rgba(99, 102, 241, 0.18);
+      color: #c7d2fe;
+    }
+    .action-badge.type,
+    .action-badge.fill {
+      background: rgba(34, 211, 238, 0.16);
+      color: #67e8f9;
+    }
+    .action-badge.drag {
+      background: rgba(168, 85, 247, 0.18);
+      color: #d8b4fe;
+    }
+    .action-badge.scroll,
+    .action-badge.scroll_to {
+      background: rgba(148, 163, 184, 0.18);
+      color: #cbd5e1;
+    }
+    .action-badge.done {
+      background: rgba(16, 185, 129, 0.18);
+      color: #6ee7b7;
+    }
+    .action-badge.fail {
+      background: rgba(244, 63, 94, 0.18);
+      color: #fda4af;
+    }
+    .action-badge.navigate,
+    .action-badge.open_tab,
+    .action-badge.switch_tab {
+      background: rgba(245, 158, 11, 0.16);
+      color: #fcd34d;
+    }
+
+    .step-reason {
+      font-size: 12px;
+      color: var(--text-secondary);
       word-break: break-word;
     }
 
+    .step-result {
+      display: flex;
+      align-items: flex-start;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 10.8px;
+      color: #6ee7b7;
+      padding-top: 2px;
+      word-break: break-word;
+    }
+
+    .step-result.err {
+      color: #fda4af;
+    }
+
+    /* Raw Logs View */
+    #step-log {
+      display: flex;
+      flex-direction: column;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-variant-numeric: tabular-nums;
+    }
+
     .log-entry {
-      padding: 2px 0;
-      border-bottom: 1px solid #f3f4f6;
+      padding: 3px 4px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+      display: flex;
+      gap: 6px;
     }
 
     .log-entry:last-child {
       border-bottom: none;
     }
 
-    .log-info {
-      color: #1f2937;
+    .log-time {
+      color: var(--text-muted);
+      flex-shrink: 0;
+      font-size: 10px;
     }
 
-    .log-ok {
-      color: #15803d;
+    .log-info .log-msg { color: #cbd5e1; }
+    .log-ok .log-msg { color: #6ee7b7; }
+    .log-error .log-msg { color: #fda4af; }
+
+    /* Status Footer */
+    .app-footer {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 7px 12px;
+      border-top: 1px solid var(--border);
+      background: rgba(11, 14, 20, 0.94);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
     }
 
-    .log-error {
-      color: #b91c1c;
+    .footer-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .footer-warn {
+      color: #fcd34d;
+      font-family: var(--font-sans);
+      font-size: 11px;
     }
   </style>
 </head>
 <body>
-  <h1>OpenCode Browser Agent</h1>
-
-  <div class="input-group">
-    <label for="opencode-url">OpenCode Server URL</label>
-    <input type="text" id="opencode-url" value="http://127.0.0.1:4096" placeholder="http://127.0.0.1:4096">
-  </div>
-
-  <div class="input-group">
-    <label for="opencode-password">Server Password</label>
-    <input type="password" id="opencode-password" placeholder="Optional (username: opencode)">
-  </div>
-
-  <div class="input-group">
-    <label for="modelSelect">Model</label>
-    <div class="model-row">
-      <select id="modelSelect">
-        <option value="">Loading models...</option>
-      </select>
-      <button id="refresh-models-btn" type="button">Refresh Models</button>
+  <header class="app-header">
+    <div class="brand">
+      <div class="brand-icon" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 4l7.07 17 2.51-7.39L21 11.07z"/>
+        </svg>
+      </div>
+      <span class="brand-title">OpenCode Agent</span>
     </div>
-  </div>
 
-  <div class="input-group">
-    <label for="goal">Goal</label>
-    <textarea id="goal" placeholder="Describe what the agent should do..."></textarea>
-  </div>
+    <div class="header-actions">
+      <span id="status-pill" class="status-pill">
+        <span class="status-dot"></span>
+        <span id="status-text">Idle</span>
+      </span>
 
-  <div class="actions">
-    <button id="test-btn" type="button">Test Connection</button>
-    <button id="run-btn" type="button">Run Agent</button>
-    <button id="stop-btn" type="button">Stop</button>
-  </div>
+      <button id="toggle-settings-btn" class="icon-btn" type="button" title="Connection & Model settings" aria-label="Connection settings">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+        <span id="conn-dot" class="conn-dot"></span>
+      </button>
 
-  <div class="log-section">
-    <label for="step-log">Step Log</label>
-    <div id="step-log" role="log" aria-live="polite"></div>
-  </div>
+      <button id="reload-ext-btn" class="icon-btn" type="button" title="Reload extension" aria-label="Reload extension">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="23 4 23 10 17 10"/>
+          <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="main-stack">
+    <!-- Active model chip when settings drawer is collapsed -->
+    <button id="model-chip" class="model-chip hidden" type="button" title="Click to edit connection or model">
+      <span class="model-chip-left">
+        <span id="model-chip-dot" class="model-chip-dot idle"></span>
+        <span id="model-chip-name" class="model-chip-name">No model selected</span>
+      </span>
+      <span class="model-chip-action">Configure</span>
+    </button>
+
+    <!-- Collapsible Connection & Model Drawer -->
+    <section id="settings-drawer" class="card drawer">
+      <div class="field">
+        <label for="opencode-url">Server URL</label>
+        <input type="text" id="opencode-url" value="http://127.0.0.1:4096" placeholder="http://127.0.0.1:4096">
+      </div>
+
+      <div class="field">
+        <label for="opencode-password">Server Password</label>
+        <div class="password-wrap">
+          <input type="password" id="opencode-password" placeholder="Optional (user: opencode)">
+          <button id="toggle-pw-btn" class="pw-toggle" type="button" title="Show/hide password" aria-label="Toggle password visibility">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="modelSelect">Model</label>
+        <div class="row-inline">
+          <select id="modelSelect">
+            <option value="">Loading models...</option>
+          </select>
+          <button id="refresh-models-btn" class="btn-secondary" type="button" title="Refresh Models">Refresh</button>
+        </div>
+      </div>
+
+      <div class="row-inline">
+        <button id="test-btn" class="btn-secondary" type="button" style="flex: 1;">Test Connection</button>
+      </div>
+    </section>
+
+    <!-- Goal Composer -->
+    <section id="composer-card" class="card composer">
+      <div class="shimmer-bar" aria-hidden="true"></div>
+      <textarea id="goal" placeholder="Describe what to do on this page..."></textarea>
+      <div class="composer-footer">
+        <div class="composer-meta">
+          <span class="steps-badge" title="Max steps per run">
+            <span>Max</span>
+            <input id="max-steps" type="number" min="1" max="50" value="15" aria-label="Max steps">
+          </span>
+          <span class="kbd-hint">Ctrl+Enter</span>
+        </div>
+        <div class="row-inline">
+          <button id="run-btn" class="btn-primary" type="button">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor">
+              <polygon points="5 3 19 12 5 21 5 3"/>
+            </svg>
+            <span>Run</span>
+          </button>
+          <button id="stop-btn" class="btn-stop hidden" type="button" disabled>
+            <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor">
+              <rect x="4" y="4" width="16" height="16" rx="2"/>
+            </svg>
+            <span>Stop</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Dual-View Activity Feed -->
+    <section class="card feed-card">
+      <div class="feed-header">
+        <div class="segmented" role="tablist">
+          <button id="tab-steps" class="seg-btn active" type="button" role="tab" aria-selected="true">Steps</button>
+          <button id="tab-logs" class="seg-btn" type="button" role="tab" aria-selected="false">Logs</button>
+        </div>
+        <div class="feed-tools">
+          <button id="copy-btn" class="icon-btn" type="button" title="Copy logs" aria-label="Copy logs">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+            </svg>
+          </button>
+          <button id="clear-btn" class="icon-btn" type="button" title="Clear feed" aria-label="Clear feed">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="3 6 5 6 21 6"/>
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+              <path d="M10 11v6M14 11v6"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div id="feed-body" class="feed-body">
+        <div id="steps-view">
+          <div id="empty-state" class="empty-state">
+            <div class="empty-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3z"/>
+              </svg>
+            </div>
+            <div class="empty-title">Ready to automate</div>
+            <div class="empty-sub">Describe a goal above or try a quick action on the current tab.</div>
+            <div class="starter-chips">
+              <button class="starter-chip" type="button" data-goal="Read and summarize this page">Read &amp; summarize</button>
+              <button class="starter-chip" type="button" data-goal="Fill the form fields on this page">Fill form fields</button>
+              <button class="starter-chip" type="button" data-goal="Scroll to the bottom of the page">Scroll to bottom</button>
+            </div>
+          </div>
+        </div>
+        <div id="step-log" class="hidden" role="log" aria-live="polite"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    <div class="footer-row">
+      <span id="footer-steps">Step 0 / 15</span>
+      <span id="footer-scan">—</span>
+    </div>
+    <div id="footer-warn" class="footer-warn hidden">Refresh tab after reloading extension</div>
+  </footer>
 
   <script src="sidepanel.js"></script>
 </body>

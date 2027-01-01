@@ -96,7 +96,11 @@ function isIgnoredElement(el) {
   let cur = el;
   while (cur) {
     if (cur.id === "agent-cursor-host") return true;
-    if (cur.getAttribute && cur.getAttribute("data-agent-ignore") === "true") {
+    if (
+      cur.getAttribute &&
+      (cur.getAttribute("data-agent-ignore") === "true" ||
+        cur.getAttribute("data-agent-cursor-host") === "true")
+    ) {
       return true;
     }
     cur = getComposedParent(cur);
@@ -1692,8 +1696,13 @@ async function handleDrag(actionObj) {
   const dstOffset = getFrameOffset(targetEl);
   const dataTransfer = new DataTransfer();
 
-  await safeCursor((c) => c._setPosition && c._setPosition(srcCoords.x + srcOffset.x, srcCoords.y + srcOffset.y));
-  await safeCursor((c) => c._setStatus && c._setStatus("Dragging..."));
+  await safeCursor((c) => {
+    if (typeof c.dragStart === "function") {
+      c.dragStart(srcCoords.x + srcOffset.x, srcCoords.y + srcOffset.y);
+    } else if (c._setPosition) {
+      c._setPosition(srcCoords.x + srcOffset.x, srcCoords.y + srcOffset.y);
+    }
+  });
 
   dispatchMouseEvent(sourceEl, "pointerdown", srcCoords, { button: 0, buttons: 1 });
   dispatchMouseEvent(sourceEl, "mousedown", srcCoords, { button: 0, buttons: 1 });
@@ -1704,7 +1713,7 @@ async function handleDrag(actionObj) {
     // Ignore if DragEvent construction is restricted
   }
 
-  const steps = 8;
+  const steps = 10;
   for (let i = 1; i <= steps; i += 1) {
     const t = i / steps;
     const coords = {
@@ -1718,9 +1727,13 @@ async function handleDrag(actionObj) {
     await safeCursor((c) => {
       const ox = srcOffset.x + (dstOffset.x - srcOffset.x) * t;
       const oy = srcOffset.y + (dstOffset.y - srcOffset.y) * t;
-      return c._setPosition && c._setPosition(coords.x + ox, coords.y + oy);
+      if (typeof c.dragMove === "function") {
+        c.dragMove(coords.x + ox, coords.y + oy);
+      } else if (c._setPosition) {
+        c._setPosition(coords.x + ox, coords.y + oy);
+      }
     });
-    await sleep(30);
+    await sleep(28);
   }
 
   try {
@@ -1734,7 +1747,10 @@ async function handleDrag(actionObj) {
 
   dispatchMouseEvent(targetEl, "pointerup", dstCoords, { button: 0, buttons: 0 });
   dispatchMouseEvent(targetEl, "mouseup", dstCoords, { button: 0, buttons: 0 });
-  await safeCursor((c) => c._setStatus && c._setStatus(""));
+  await safeCursor((c) => {
+    if (typeof c.dragEnd === "function") c.dragEnd();
+    else if (c._setStatus) c._setStatus("");
+  });
 
   return { ok: true, detail: `Dragged element ${srcRawId} to element ${dstRawId}` };
 }
@@ -1943,6 +1959,7 @@ async function executeAction(actionObj) {
     }
 
     if (act === "scroll_to") {
+      await safeCursor((c) => c.setAction && c.setAction("Scroll"));
       el.scrollIntoView({ behavior: "smooth", block: "center" });
       await sleep(200);
       return {
@@ -1967,7 +1984,7 @@ async function executeAction(actionObj) {
     if (act === "hover") {
       const check = await ensureActionable(el, { allowCovered: true });
       if (!check.ok) return check;
-      await moveCursorToElement(el, "Hovering...");
+      await moveCursorToElement(el, "Hover");
       const coords = getElementCenter(el);
       dispatchMouseSequence(
         el,
@@ -1975,7 +1992,6 @@ async function executeAction(actionObj) {
         { coords, button: 0, buttons: 0 }
       );
       await sleep(150);
-      await safeCursor((c) => c._setStatus && c._setStatus(""));
       return { ok: true, detail: `Hovered <${describeElement(el)}>` };
     }
 
@@ -1985,10 +2001,11 @@ async function executeAction(actionObj) {
       const btn = parseButton(actionObj.button);
       const mods = parseModifiers(actionObj.modifiers);
       const coords = getElementCenter(el);
+      const offset = getFrameOffset(el);
       const paired = pairedInputMap.get(el);
       const beforeChecked = paired ? Boolean(paired.checked) : null;
 
-      await moveCursorToElement(el, actionObj.label || "Clicking...");
+      await moveCursorToElement(el, actionObj.label || "Click");
       dispatchMouseSequence(
         el,
         ["pointerover", "mouseover", "pointermove", "mousemove", "pointerdown", "mousedown", "pointerup", "mouseup"],
@@ -1996,11 +2013,11 @@ async function executeAction(actionObj) {
       );
 
       if (btn.button === 0) {
-        const offset = getFrameOffset(el);
         if (offset.x || offset.y || !window.agentCursor) {
           el.click();
+          await safeCursor((c) => c.click && c.click(coords.x + offset.x, coords.y + offset.y));
         } else {
-          await safeCursor((c) => c.click(el, actionObj.label || "Clicking..."));
+          await safeCursor((c) => c.click(el, actionObj.label || "Click"));
         }
         if (paired && paired.checked === beforeChecked) {
           await sleep(50);
@@ -2009,10 +2026,10 @@ async function executeAction(actionObj) {
           }
         }
       } else if (btn.button === 2) {
+        await safeCursor((c) => c.rightclick && c.rightclick(coords.x + offset.x, coords.y + offset.y));
         dispatchMouseEvent(el, "contextmenu", coords, { ...btn, ...mods });
       }
 
-      await safeCursor((c) => c._setStatus && c._setStatus(""));
       const stateNote = paired ? ` (checked=${Boolean(paired.checked)})` : "";
       return {
         ok: true,
@@ -2025,7 +2042,9 @@ async function executeAction(actionObj) {
       if (!check.ok) return check;
       const mods = parseModifiers(actionObj.modifiers);
       const coords = getElementCenter(el);
-      await moveCursorToElement(el, "Double-clicking...");
+      const offset = getFrameOffset(el);
+      await moveCursorToElement(el, "Double-click");
+      await safeCursor((c) => c.dblclick && c.dblclick(coords.x + offset.x, coords.y + offset.y));
       dispatchMouseSequence(
         el,
         ["pointerdown", "mousedown", "pointerup", "mouseup", "click"],
@@ -2036,7 +2055,6 @@ async function executeAction(actionObj) {
         ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"],
         { coords, button: 0, buttons: 1, detail: 2, ...mods }
       );
-      await safeCursor((c) => c._setStatus && c._setStatus(""));
       return { ok: true, detail: `Double-clicked <${describeElement(el)}>` };
     }
 
@@ -2045,13 +2063,14 @@ async function executeAction(actionObj) {
       if (!check.ok) return check;
       const mods = parseModifiers(actionObj.modifiers);
       const coords = getElementCenter(el);
-      await moveCursorToElement(el, "Right-clicking...");
+      const offset = getFrameOffset(el);
+      await moveCursorToElement(el, "Right-click");
+      await safeCursor((c) => c.rightclick && c.rightclick(coords.x + offset.x, coords.y + offset.y));
       dispatchMouseSequence(
         el,
         ["pointerdown", "mousedown", "pointerup", "mouseup", "contextmenu"],
         { coords, button: 2, buttons: 2, ...mods }
       );
-      await safeCursor((c) => c._setStatus && c._setStatus(""));
       return { ok: true, detail: `Right-clicked <${describeElement(el)}>` };
     }
 
@@ -2067,7 +2086,7 @@ async function executeAction(actionObj) {
       const textValue = String(actionObj.text ?? actionObj.value ?? "");
       const clearFirst = act === "fill" || Boolean(actionObj.clear);
 
-      await moveCursorToElement(target, act === "fill" ? "Filling..." : "Typing...");
+      await moveCursorToElement(target, act === "fill" ? "Fill" : "Type");
       target.click();
       target.focus();
       await sleep(50);
@@ -2082,7 +2101,7 @@ async function executeAction(actionObj) {
         await insertRichText(target, textValue, clearFirst);
       }
 
-      await safeCursor((c) => c._setStatus && c._setStatus(""));
+      await safeCursor((c) => c.setTyping && c.setTyping(false));
 
       const verify = await verifyValueContains(target, textValue, { exact: false });
       if (!verify.ok) {
@@ -2213,6 +2232,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         error: err && err.message ? err.message : String(err)
       });
     }
+    return false;
+  }
+
+  if (message.type === "HIDE_CURSOR") {
+    try {
+      if (window.agentCursor && typeof window.agentCursor.hide === "function") {
+        window.agentCursor.hide();
+      }
+    } catch {
+      // Never block lifecycle cleanup
+    }
+    sendResponse({ ok: true });
     return false;
   }
 
