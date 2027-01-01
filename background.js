@@ -245,13 +245,14 @@ function buildPlannerPrompt(goal, context, history, retryHint = "") {
       ? context.openTabs.join("\n")
       : "(unavailable)";
   const lastActionText = context.lastActionText || "None yet.";
-  const excerptText = context.textExcerpt || "(empty)";
+  const questionBlocksText = context.questionBlocksText || "(none detected)";
+  const pageText = context.pageText || context.textExcerpt || "(empty)";
   const snapshotText = context.snapshot || "(no interactive elements)";
 
   const parts = [
     "<SYSTEM_RULES>",
     "You are ONLY a vision-free browser planner.",
-    'Return ONE flat JSON object ONLY — NEVER wrap it in {"actions": [...]} or an array. Use "action" (not "type") for the action name. Example: {"action":"click","id":1,"reason":"..."}',
+    'Keep returning ONE flat JSON object using "action" (never wrapped in an "actions" array or nested object). Example: {"action":"click","id":1,"reason":"..."}',
     "Reply with STRICT SINGLE JSON OBJECT ONLY (no prose, no markdown fences, no tool calls).",
     "",
     "Available actions:",
@@ -271,6 +272,12 @@ function buildPlannerPrompt(goal, context, history, retryHint = "") {
     "4. If an element is covered by a cookie banner/modal/popup, dismiss the covering element first.",
     "5. Stop on sensitive actions (real purchases, deleting data, sending irreversible messages, entering passwords) unless explicitly instructed, returning done with a note asking the user to confirm/complete it.",
     "6. Use press only for control/navigation keys (Enter, Tab, Escape, Backspace, Delete, Ctrl+A, Arrow*), never to type letters one by one.",
+    "7. Before clicking an answer, carefully read the full question text in DETECTED_QUESTION_BLOCKS / VISIBLE_PAGE_TEXT and match it against the exact label of each option (radio/checkbox/button/card).",
+    "8. If a button like Next, Submit, Check, or Skip is marked [off-screen], click or scroll_to it directly instead of claiming it is missing.",
+    "9. If a quiz question is not yet visible, scroll down or call read once before assuming it doesn't exist.",
+    "10. If Next/Submit is disabled, select an answer first — or look for a Skip button if instructed to skip.",
+    "11. After submitting/clicking Next, wait briefly if needed and re-check the new question text in the next scan to confirm the page actually advanced.",
+    "12. Keep returning ONE flat JSON object using 'action' (never wrapped in an 'actions' array).",
     "</SYSTEM_RULES>",
     "",
     "<GOAL>",
@@ -293,9 +300,13 @@ function buildPlannerPrompt(goal, context, history, retryHint = "") {
     historyText,
     "</RECENT_HISTORY>",
     "",
-    "<PAGE_TEXT_EXCERPT>",
-    excerptText,
-    "</PAGE_TEXT_EXCERPT>",
+    "<DETECTED_QUESTION_BLOCKS>",
+    questionBlocksText,
+    "</DETECTED_QUESTION_BLOCKS>",
+    "",
+    "<VISIBLE_PAGE_TEXT>",
+    pageText,
+    "</VISIBLE_PAGE_TEXT>",
     "",
     "<INTERACTIVE_ELEMENTS>",
     snapshotText,
@@ -817,9 +828,215 @@ async function getOpenTabsSummary(windowId, targetTabId) {
   }
 }
 
+function isNonInjectableFrameUrl(url) {
+  if (!url || typeof url !== "string") return false;
+  return /^(chrome|chrome-extension|edge|devtools|view-source):/i.test(url) ||
+    /^https:\/\/chromewebstore\.google\.com/i.test(url) ||
+    /^https:\/\/chrome\.google\.com\/webstore/i.test(url);
+}
+
+function getShortFrameLabel(frameId, title, url) {
+  let host = "";
+  try {
+    host = url ? new URL(url).host : "";
+  } catch {
+    host = String(url || "").slice(0, 40);
+  }
+  const label = title ? String(title).slice(0, 32) : host || "frame";
+  return `[Frame #${frameId} - ${label}]`;
+}
+
+function formatAggregatedElementLine(globalId, frameId, meta) {
+  const parts = [`[${globalId}]`];
+  if (frameId !== 0) parts.push(`[frame ${frameId}]`);
+  parts.push(meta.tag || "el");
+
+  const typeRole = [meta.inputType || meta.type, meta.role].filter(Boolean).join("/");
+  if (typeRole) parts.push(`(${typeRole})`);
+  if (meta.inputType === "radio") parts.push("[radio]");
+  else if (meta.inputType === "checkbox") parts.push("[checkbox]");
+  if (meta.label) parts.push(`"${String(meta.label).replace(/"/g, "'").slice(0, 140)}"`);
+  if (meta.value !== undefined && meta.value !== "") {
+    parts.push(`value="${String(meta.value).replace(/"/g, "'").slice(0, 60)}"`);
+  }
+  if (meta.href) parts.push(`href=${meta.href}`);
+
+  if (meta.inViewport === false) parts.push("[off-screen]");
+  if (meta.disabled) parts.push("[disabled]");
+  if (meta.checked === true) parts.push("[checked]");
+  else if (meta.checked === false) parts.push("[unchecked]");
+
+  const extraFlags = [];
+  if (meta.expanded !== undefined) extraFlags.push(`expanded=${meta.expanded}`);
+  if (meta.selected !== undefined) extraFlags.push(`selected=${meta.selected}`);
+  if (meta.contenteditable) extraFlags.push("contenteditable");
+  if (meta.scrollable) extraFlags.push("scrollable");
+  if (extraFlags.length > 0) parts.push(`{${extraFlags.join(",")}}`);
+
+  if (Array.isArray(meta.options) && meta.options.length > 0) {
+    const optPreview = meta.options
+      .map((o) => `${o.value}:${String(o.text || "").slice(0, 24)}`)
+      .join(" | ");
+    parts.push(`opts=[${optPreview}]`);
+  }
+
+  return parts.join(" ");
+}
+
+async function scanAllFrames(tabId, fallbackUrl) {
+  let frames = [{ frameId: 0, url: fallbackUrl }];
+  try {
+    if (chrome.webNavigation && typeof chrome.webNavigation.getAllFrames === "function") {
+      const discovered = await chrome.webNavigation.getAllFrames({ tabId });
+      if (Array.isArray(discovered) && discovered.length > 0) {
+        frames = discovered.filter((f) => f && typeof f.frameId === "number" && !isNonInjectableFrameUrl(f.url));
+      }
+    }
+  } catch {
+    frames = [{ frameId: 0, url: fallbackUrl }];
+  }
+
+  if (frames.length === 0) {
+    frames = [{ frameId: 0, url: fallbackUrl }];
+  }
+
+  const frameElementMap = new Map();
+  const respondedFrames = [];
+  const rejectedFrames = [];
+  const elementLines = [];
+  const questionBlocks = [];
+  const pageTextSections = [];
+  let totalShadowRoots = 0;
+  let totalZeroRectHosts = 0;
+  let totalPageTextChars = 0;
+  let nextGlobalId = 0;
+  let topScan = null;
+  let bestFrameId = 0;
+  let bestFrameScore = -1;
+
+  const initialResults = [];
+
+  for (const frame of frames) {
+    const frameId = frame.frameId;
+    const frameUrl = frame.url || "";
+    let res = null;
+    try {
+      res = await chrome.tabs.sendMessage(
+        tabId,
+        { type: "SCAN_PAGE", skipSameOriginIframes: true },
+        { frameId }
+      );
+    } catch {
+      rejectedFrames.push(`#${frameId} (${frameUrl || "unknown"})`);
+      continue;
+    }
+
+    if (!res || !res.ok) {
+      rejectedFrames.push(`#${frameId} (${frameUrl || "unknown"})`);
+      continue;
+    }
+
+    const fUrl = res.url || frameUrl;
+    respondedFrames.push({
+      frameId,
+      url: fUrl,
+      title: res.title || "",
+      textLen: (res.pageText || "").length,
+      questionCount: Array.isArray(res.questionBlocks) ? res.questionBlocks.length : 0
+    });
+
+    if (frameId === 0) {
+      topScan = res;
+    }
+
+    initialResults.push({ frameId, frameUrl: fUrl, res });
+  }
+
+  // Fallback: if zero child frames responded and top frame succeeded,
+  // re-scan frameId 0 with skipSameOriginIframes: false so same-origin iframes are crawled
+  const childFrameResponded = respondedFrames.some((f) => f.frameId !== 0);
+  let scanResults = initialResults;
+  if (!childFrameResponded && topScan) {
+    try {
+      const deepTop = await chrome.tabs.sendMessage(
+        tabId,
+        { type: "SCAN_PAGE", skipSameOriginIframes: false },
+        { frameId: 0 }
+      );
+      if (deepTop && deepTop.ok) {
+        topScan = deepTop;
+        scanResults = [{ frameId: 0, frameUrl: deepTop.url || fallbackUrl, res: deepTop }];
+      }
+    } catch {
+      scanResults = initialResults;
+    }
+  }
+
+  for (const { frameId, frameUrl, res } of scanResults) {
+    const stats = res.stats || {};
+    totalShadowRoots += Number(stats.shadowRoots || 0);
+    totalZeroRectHosts += Number(stats.zeroRectHosts || 0);
+
+    const frameScore =
+      (Array.isArray(res.questionBlocks) ? res.questionBlocks.length * 400 : 0) +
+      (res.pageText || "").length +
+      (Array.isArray(res.elements) ? res.elements.length * 10 : 0);
+    if (frameScore > bestFrameScore) {
+      bestFrameScore = frameScore;
+      bestFrameId = frameId;
+    }
+
+    const frameElems = Array.isArray(res.elements) ? res.elements : [];
+    const frameText = typeof res.pageText === "string" ? res.pageText.trim() : "";
+
+    if (frameElems.length > 0 || frameText.length > 40) {
+      if (Array.isArray(res.questionBlocks) && res.questionBlocks.length > 0) {
+        const label = scanResults.length > 1 ? `${getShortFrameLabel(frameId, res.title, res.url || frameUrl)}\n` : "";
+        questionBlocks.push(`${label}${res.questionBlocks.map((b) => `- ${b}`).join("\n")}`);
+      }
+
+      if (frameText.length > 0) {
+        const label = scanResults.length > 1 ? `${getShortFrameLabel(frameId, res.title, res.url || frameUrl)}\n` : "";
+        pageTextSections.push(`${label}${frameText}`);
+        totalPageTextChars += frameText.length;
+      }
+    }
+
+    for (const meta of frameElems) {
+      nextGlobalId += 1;
+      frameElementMap.set(nextGlobalId, {
+        frameId,
+        localId: meta.id,
+        frameUrl: res.url || frameUrl
+      });
+      elementLines.push(formatAggregatedElementLine(nextGlobalId, frameId, meta));
+    }
+  }
+
+  const combinedPageText = pageTextSections.join("\n\n").slice(0, 3200);
+
+  return {
+    frameElementMap,
+    respondedFrames,
+    rejectedFrames,
+    bestFrameId,
+    totalElements: nextGlobalId,
+    totalShadowRoots,
+    totalZeroRectHosts,
+    totalPageTextChars,
+    topScan,
+    questionBlocksText: questionBlocks.join("\n\n").slice(0, 2200),
+    pageText: combinedPageText,
+    snapshot: elementLines.join("\n")
+  };
+}
+
 async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
   isRunning = true;
   let targetTabId = initialTabId;
+  let activeFrameId = 0;
+  let frameElementMap = new Map();
+  let lastRespondedFrameIds = [0];
   const history = [];
   let lastActionText = "None yet.";
   let lastFailedKey = "";
@@ -859,61 +1076,80 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
       }
 
       const openTabs = await getOpenTabsSummary(currentTab.windowId, targetTabId);
-      let scanRes = null;
+      let scanAgg = null;
 
       if (isRestrictedUrl(currentTab.url)) {
         sendLogToPanel(`Step ${step}: Tab URL is restricted (${currentTab.url}); skipping DOM scan.`);
-        scanRes = {
-          ok: false,
-          url: currentTab.url,
-          title: currentTab.title || "",
-          scroll: { x: 0, y: 0, maxX: 0, maxY: 0, viewportW: 0, viewportH: 0 },
-          textExcerpt: "(Restricted browser page — use navigate or open_tab to go to an http/https URL.)",
-          report: "(Restricted page: no interactive DOM elements accessible.)"
+        frameElementMap = new Map();
+        lastRespondedFrameIds = [];
+        scanAgg = {
+          frameElementMap,
+          respondedFrames: [],
+          rejectedFrames: [],
+          bestFrameId: 0,
+          totalElements: 0,
+          totalShadowRoots: 0,
+          totalZeroRectHosts: 0,
+          totalPageTextChars: 0,
+          topScan: {
+            url: currentTab.url,
+            title: currentTab.title || "",
+            scroll: { x: 0, y: 0, maxX: 0, maxY: 0, viewportW: 0, viewportH: 0 }
+          },
+          questionBlocksText: "",
+          pageText: "(Restricted browser page — use navigate or open_tab to go to an http/https URL.)",
+          snapshot: "(Restricted page: no interactive DOM elements accessible.)"
         };
       } else {
         sendLogToPanel(`Step ${step}: Scanning page...`);
-        try {
-          scanRes = await chrome.tabs.sendMessage(targetTabId, { type: "SCAN_PAGE" });
-        } catch (scanErr) {
-          stopReason = "error";
-          const msg = scanErr && scanErr.message ? scanErr.message : String(scanErr);
-          if (msg.includes("Receiving end does not exist")) {
-            throw new Error("Could not connect to the target tab. Refresh the page and try again.");
-          }
-          throw scanErr;
-        }
+        scanAgg = await scanAllFrames(targetTabId, currentTab.url);
         if (!isRunning) {
           stopReason = "stopped";
           break;
         }
 
-        if (!scanRes || !scanRes.ok || !scanRes.report) {
-          stopReason = "error";
-          throw new Error(
-            scanRes && scanRes.error ? `Page scan failed: ${scanRes.error}` : "Page scan returned no report."
-          );
+        frameElementMap = scanAgg.frameElementMap;
+        lastRespondedFrameIds = scanAgg.respondedFrames.map((f) => f.frameId);
+        if (lastRespondedFrameIds.length > 0 && !lastRespondedFrameIds.includes(activeFrameId)) {
+          activeFrameId = scanAgg.bestFrameId;
         }
 
-        const elementCount = Array.isArray(scanRes.elements)
-          ? scanRes.elements.length
-          : (scanRes.report.match(/^\[\d+\]/gm) || []).length;
+        if (scanAgg.respondedFrames.length === 0) {
+          sendLogToPanel(
+            `Warning: No frames responded to SCAN_PAGE (rejected: ${scanAgg.rejectedFrames.join(", ") || "none"}). Refresh the tab and retry.`,
+            "error"
+          );
+          stopReason = "error";
+          throw new Error("Could not connect to any frame in the target tab. Refresh the page and try again.");
+        }
+
         sendLogToPanel(
-          `Step ${step}: Found ${elementCount} interactive element${elementCount === 1 ? "" : "s"}.`
+          `Step ${step}: Found ${scanAgg.totalElements} elements across ${scanAgg.respondedFrames.length} frame(s) (${scanAgg.totalShadowRoots} shadow roots, ${scanAgg.totalZeroRectHosts || 0} 0-rect hosts, ${scanAgg.totalPageTextChars} text chars).`
         );
+
+        if (scanAgg.totalElements === 0) {
+          const okList = scanAgg.respondedFrames.map((f) => `#${f.frameId} (${f.url || "unknown"})`).join(", ");
+          const badList = scanAgg.rejectedFrames.join(", ") || "none";
+          sendLogToPanel(
+            `Warning: 0 elements found. Responded: [${okList}] | Rejected: [${badList}]`,
+            "error"
+          );
+        }
       }
 
+      const topScan = scanAgg.topScan || {};
       const context = {
         currentTab: {
           id: targetTabId,
-          title: scanRes.title || currentTab.title || "",
-          url: scanRes.url || currentTab.url || ""
+          title: topScan.title || currentTab.title || "",
+          url: topScan.url || currentTab.url || ""
         },
-        scroll: scanRes.scroll || {},
+        scroll: topScan.scroll || {},
         openTabs,
         lastActionText,
-        textExcerpt: scanRes.textExcerpt || "",
-        snapshot: scanRes.report || ""
+        questionBlocksText: scanAgg.questionBlocksText || "(none detected)",
+        pageText: scanAgg.pageText || "(empty)",
+        snapshot: scanAgg.snapshot || "(no interactive elements)"
       };
 
       const decision = await requestNextAction(
@@ -974,19 +1210,23 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
         } else {
           await chrome.tabs.update(targetTabId, { url: decision.url.trim() });
           await waitForTabComplete(targetTabId, 12000);
+          activeFrameId = 0;
           execRes = { ok: true, detail: `Navigated to ${decision.url.trim()}` };
         }
       } else if (act === "back") {
         await chrome.tabs.goBack(targetTabId);
         await waitForTabComplete(targetTabId, 12000);
+        activeFrameId = 0;
         execRes = { ok: true, detail: "Navigated back" };
       } else if (act === "forward") {
         await chrome.tabs.goForward(targetTabId);
         await waitForTabComplete(targetTabId, 12000);
+        activeFrameId = 0;
         execRes = { ok: true, detail: "Navigated forward" };
       } else if (act === "reload") {
         await chrome.tabs.reload(targetTabId);
         await waitForTabComplete(targetTabId, 12000);
+        activeFrameId = 0;
         execRes = { ok: true, detail: "Reloaded tab" };
       } else if (act === "open_tab") {
         const createOpts = { active: true };
@@ -1000,6 +1240,7 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
         if (!execRes) {
           const newTab = await chrome.tabs.create(createOpts);
           targetTabId = newTab.id;
+          activeFrameId = 0;
           if (createOpts.url) {
             await waitForTabComplete(targetTabId, 12000);
           }
@@ -1012,6 +1253,7 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
         } else {
           await chrome.tabs.update(nextTabId, { active: true });
           targetTabId = nextTabId;
+          activeFrameId = 0;
           execRes = { ok: true, detail: `Switched to tab [${targetTabId}]` };
         }
       } else if (act === "close_tab") {
@@ -1031,6 +1273,7 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
               break;
             }
             targetTabId = fallback.id;
+            activeFrameId = 0;
             await chrome.tabs.update(targetTabId, { active: true });
           }
           execRes = { ok: true, detail: `Closed tab [${closeId}], active target is [${targetTabId}]` };
@@ -1047,22 +1290,128 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
         !decision.gone
       ) {
         const ok = await interruptibleSleep(decision.ms);
-        execRes = ok ? { ok: true, detail: `Waited ${Math.min(Math.max(0, Number(decision.ms) || 0), 10000)}ms` } : { ok: false, error: "Stopped by user." };
+        execRes = ok
+          ? { ok: true, detail: `Waited ${Math.min(Math.max(0, Number(decision.ms) || 0), 10000)}ms` }
+          : { ok: false, error: "Stopped by user." };
       } else if (isRestrictedUrl(currentTab.url)) {
         execRes = {
           ok: false,
           error: `Cannot execute "${act}" on restricted page (${currentTab.url}). Use navigate or open_tab.`
         };
+      } else if (act === "read") {
+        const readParts = [];
+        const frameIds = lastRespondedFrameIds.length > 0 ? lastRespondedFrameIds : [0];
+        for (const fid of frameIds) {
+          try {
+            const r = await chrome.tabs.sendMessage(
+              targetTabId,
+              { type: "EXECUTE_ACTION", action: decision },
+              { frameId: fid }
+            );
+            if (r && r.ok && r.data) {
+              readParts.push(frameIds.length > 1 ? `[Frame #${fid}]\n${r.data}` : String(r.data));
+            }
+          } catch {
+            // Skip unresponsive frame
+          }
+        }
+        const combined = readParts.join("\n\n").slice(0, 6000);
+        execRes = combined
+          ? { ok: true, detail: `Read ${combined.length} chars across ${readParts.length} frame(s)`, data: combined }
+          : { ok: false, error: "No readable text found in any frame." };
+      } else if (act === "drag") {
+        const srcGlobal = Number(decision.sourceId ?? decision.fromId ?? decision.id);
+        const dstGlobal = Number(decision.targetId ?? decision.toId);
+        const srcEntry = frameElementMap.get(srcGlobal);
+        const dstEntry = frameElementMap.get(dstGlobal);
+        if (!srcEntry || !dstEntry) {
+          execRes = { ok: false, error: `Drag source/target ID not found in latest scan (${srcGlobal} -> ${dstGlobal}).` };
+        } else if (srcEntry.frameId !== dstEntry.frameId) {
+          execRes = {
+            ok: false,
+            error: `Cannot drag across different frames (frame ${srcEntry.frameId} -> frame ${dstEntry.frameId}).`
+          };
+        } else {
+          const routedAction = {
+            ...decision,
+            sourceId: srcEntry.localId,
+            targetId: dstEntry.localId
+          };
+          activeFrameId = srcEntry.frameId;
+          execRes = await chrome.tabs.sendMessage(
+            targetTabId,
+            { type: "EXECUTE_ACTION", action: routedAction },
+            { frameId: srcEntry.frameId }
+          );
+        }
       } else {
-        try {
-          execRes = await chrome.tabs.sendMessage(targetTabId, {
-            type: "EXECUTE_ACTION",
-            action: decision
-          });
-        } catch (sendErr) {
-          const sendErrMsg = sendErr && sendErr.message ? sendErr.message : String(sendErr);
-          sendLogToPanel(`Action result error: ${sendErrMsg}`, "error");
-          throw sendErr;
+        const rawId = decision.id ?? decision.elementId ?? decision.targetId;
+        const hasId = rawId !== undefined && rawId !== null && rawId !== "";
+
+        if (hasId) {
+          const entry = frameElementMap.get(Number(rawId));
+          if (!entry) {
+            execRes = {
+              ok: false,
+              error: `Element id="${rawId}" not found in latest multi-frame scan.`
+            };
+          } else {
+            const routedAction = { ...decision, id: entry.localId };
+            delete routedAction.elementId;
+            delete routedAction.targetId;
+            activeFrameId = entry.frameId;
+            try {
+              execRes = await chrome.tabs.sendMessage(
+                targetTabId,
+                { type: "EXECUTE_ACTION", action: routedAction },
+                { frameId: entry.frameId }
+              );
+            } catch (sendErr) {
+              const sendErrMsg = sendErr && sendErr.message ? sendErr.message : String(sendErr);
+              sendLogToPanel(`Action result error (frame ${entry.frameId}): ${sendErrMsg}`, "error");
+              execRes = { ok: false, error: `Frame ${entry.frameId} error: ${sendErrMsg}` };
+            }
+          }
+        } else if (act === "wait" && (decision.text || decision.selector || decision.gone)) {
+          const candidateFrames = [
+            activeFrameId,
+            ...lastRespondedFrameIds.filter((fid) => fid !== activeFrameId)
+          ];
+          const uniqueFrames = Array.from(new Set(candidateFrames));
+          let matched = null;
+          for (const fid of uniqueFrames) {
+            try {
+              const r = await chrome.tabs.sendMessage(
+                targetTabId,
+                { type: "EXECUTE_ACTION", action: { ...decision, timeout: Math.min(Number(decision.timeout) || 3000, 3000) } },
+                { frameId: fid }
+              );
+              if (r && r.ok) {
+                matched = r;
+                activeFrameId = fid;
+                break;
+              }
+            } catch {
+              // Try next frame
+            }
+          }
+          execRes = matched || { ok: false, error: `Wait condition not met in any frame.` };
+        } else {
+          const targetFrame = lastRespondedFrameIds.includes(activeFrameId)
+            ? activeFrameId
+            : scanAgg.bestFrameId;
+          activeFrameId = targetFrame;
+          try {
+            execRes = await chrome.tabs.sendMessage(
+              targetTabId,
+              { type: "EXECUTE_ACTION", action: decision },
+              { frameId: targetFrame }
+            );
+          } catch (sendErr) {
+            const sendErrMsg = sendErr && sendErr.message ? sendErr.message : String(sendErr);
+            sendLogToPanel(`Action result error (frame ${targetFrame}): ${sendErrMsg}`, "error");
+            execRes = { ok: false, error: `Frame ${targetFrame} error: ${sendErrMsg}` };
+          }
         }
       }
 

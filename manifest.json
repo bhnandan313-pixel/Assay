@@ -3,7 +3,7 @@
   "name": "Vision-Free Browser Agent",
   "version": "1.0.0",
   "description": "A vision-free browser agent with a virtual cursor connected to a local OpenCode server.",
-  "permissions": ["activeTab", "scripting", "sidePanel", "storage", "tabs"],
+  "permissions": ["activeTab", "scripting", "sidePanel", "storage", "tabs", "webNavigation"],
   "host_permissions": [
     "<all_urls>",
     "http://127.0.0.1:4096/*",
@@ -18,7 +18,9 @@
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
-      "js": ["cursor.js", "content.js"]
+      "js": ["cursor.js", "content.js"],
+      "all_frames": true,
+      "match_about_blank": true
     }
   ],
   "action": {}
