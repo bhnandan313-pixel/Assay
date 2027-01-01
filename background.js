@@ -251,6 +251,7 @@ function buildPlannerPrompt(goal, context, history, retryHint = "") {
   const parts = [
     "<SYSTEM_RULES>",
     "You are ONLY a vision-free browser planner.",
+    'Return ONE flat JSON object ONLY — NEVER wrap it in {"actions": [...]} or an array. Use "action" (not "type") for the action name. Example: {"action":"click","id":1,"reason":"..."}',
     "Reply with STRICT SINGLE JSON OBJECT ONLY (no prose, no markdown fences, no tool calls).",
     "",
     "Available actions:",
@@ -478,38 +479,106 @@ async function pollForAssistantReply(
   );
 }
 
-function parseDecisionJson(rawText) {
+function extractFirstJsonSubstring(text) {
+  let start = -1;
+  let openChar = "";
+  let closeChar = "";
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "{" || ch === "[") {
+      start = i;
+      openChar = ch;
+      closeChar = ch === "{" ? "}" : "]";
+      break;
+    }
+  }
+
+  if (start === -1) {
+    throw new Error("No JSON object or array found in model reply.");
+  }
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === openChar) {
+      depth += 1;
+    } else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) {
+        return text.slice(start, i + 1);
+      }
+    }
+  }
+
+  throw new Error("Incomplete JSON object or array in model reply.");
+}
+
+function parseActionReply(rawText) {
   if (typeof rawText !== "string" || !rawText.trim()) {
     throw new Error("Assistant returned an empty response.");
   }
 
-  let cleaned = rawText
+  const cleaned = rawText
     .replace(/```json\s*/gi, "")
     .replace(/```/g, "")
     .trim();
 
-  const firstBrace = cleaned.indexOf("{");
-  const lastBrace = cleaned.lastIndexOf("}");
-  if (firstBrace === -1 || lastBrace === -1 || lastBrace < firstBrace) {
-    throw new Error("No JSON object found in model reply.");
+  const jsonSubstring = extractFirstJsonSubstring(cleaned);
+  const parsed = JSON.parse(jsonSubstring);
+
+  let candidate;
+  if (Array.isArray(parsed)) {
+    if (parsed.length === 0) {
+      throw new Error("Model returned an empty actions array.");
+    }
+    if (parsed.length > 1) {
+      sendLogToPanel("Model returned multiple actions; executing first action and re-scanning.");
+    }
+    candidate = parsed[0];
+  } else if (parsed && Array.isArray(parsed.actions) && parsed.actions.length > 0) {
+    if (parsed.actions.length > 1) {
+      sendLogToPanel("Model returned multiple actions; executing first action and re-scanning.");
+    }
+    candidate = parsed.actions[0];
+  } else if (parsed && parsed.action && typeof parsed.action === "object" && !Array.isArray(parsed.action)) {
+    candidate = parsed.action;
+  } else {
+    candidate = parsed;
   }
 
-  const jsonSubstring = cleaned.slice(firstBrace, lastBrace + 1);
-  const parsed = JSON.parse(jsonSubstring);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
     throw new Error("Decision must be a JSON object.");
   }
 
-  const rawAction = typeof (parsed.action ?? parsed.type) === "string"
-    ? String(parsed.action ?? parsed.type).trim().toLowerCase()
-    : "";
-  const action = ACTION_ALIASES[rawAction] || rawAction;
-  if (!VALID_ACTIONS.has(action)) {
-    throw new Error(`Invalid action "${parsed.action ?? parsed.type}".`);
+  const rawName = String(candidate.action ?? candidate.type ?? "").toLowerCase().trim();
+  if (!rawName) {
+    throw new Error("no valid action/type key");
   }
 
-  parsed.action = action;
-  return parsed;
+  const actionName = ACTION_ALIASES[rawName] || rawName;
+  if (!VALID_ACTIONS.has(actionName)) {
+    throw new Error(`Invalid action "${rawName}".`);
+  }
+
+  candidate.action = actionName;
+  return candidate;
 }
 
 async function requestNextAction(
@@ -607,9 +676,13 @@ async function requestNextAction(
   sendLogToPanel(`Model reply: ${firstRaw.slice(0, 180)}`);
 
   try {
-    return parseDecisionJson(firstRaw);
+    return parseActionReply(firstRaw);
   } catch (firstErr) {
-    sendLogToPanel("Failed to parse JSON action from model reply", "error");
+    const errMsg = firstErr && firstErr.message ? firstErr.message : String(firstErr);
+    sendLogToPanel(
+      `Failed to parse JSON action (${errMsg}). Raw: ${firstRaw.slice(0, 220)}`,
+      "error"
+    );
     return null;
   }
 }
@@ -768,11 +841,19 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
 
     await setSessionModel(baseUrl, currentSessionId, password, model);
 
-    for (let step = 1; step <= MAX_STEPS && isRunning; step += 1) {
+    let stopReason = "max_steps";
+
+    for (let step = 1; step <= MAX_STEPS; step += 1) {
+      if (!isRunning) {
+        stopReason = "stopped";
+        break;
+      }
+
       let currentTab;
       try {
         currentTab = await chrome.tabs.get(targetTabId);
       } catch {
+        stopReason = "error";
         throw new Error(`Target tab (${targetTabId}) was closed.`);
       }
 
@@ -794,15 +875,20 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
         try {
           scanRes = await chrome.tabs.sendMessage(targetTabId, { type: "SCAN_PAGE" });
         } catch (scanErr) {
+          stopReason = "error";
           const msg = scanErr && scanErr.message ? scanErr.message : String(scanErr);
           if (msg.includes("Receiving end does not exist")) {
             throw new Error("Could not connect to the target tab. Refresh the page and try again.");
           }
           throw scanErr;
         }
-        if (!isRunning) break;
+        if (!isRunning) {
+          stopReason = "stopped";
+          break;
+        }
 
         if (!scanRes || !scanRes.ok || !scanRes.report) {
+          stopReason = "error";
           throw new Error(
             scanRes && scanRes.error ? `Page scan failed: ${scanRes.error}` : "Page scan returned no report."
           );
@@ -839,7 +925,14 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
         step,
         model
       );
-      if (!decision || !isRunning) break;
+      if (!isRunning) {
+        stopReason = "stopped";
+        break;
+      }
+      if (!decision) {
+        stopReason = "error";
+        break;
+      }
 
       const reason =
         decision.action === "done"
@@ -859,12 +952,14 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
 
       if (decision.action === "done") {
         sendLogToPanel(`Done: ${decision.summary || "Goal accomplished."}`, "ok");
+        stopReason = "done";
         isRunning = false;
         break;
       }
 
       if (decision.action === "fail") {
         sendLogToPanel(`Failed: ${decision.reason || "Agent reported failure."}`, "error");
+        stopReason = "fail";
         isRunning = false;
         break;
       }
@@ -930,6 +1025,7 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
             const fallback = windowTabs.find((t) => t.id !== closeId);
             if (!fallback) {
               sendLogToPanel("Action result: Closed last tab. Stopping agent.", "info");
+              stopReason = "stopped";
               isRunning = false;
               break;
             }
@@ -998,9 +1094,13 @@ async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
       }
 
       await interruptibleSleep(600);
+      if (!isRunning) {
+        stopReason = "stopped";
+        break;
+      }
     }
 
-    if (isRunning) {
+    if (stopReason === "max_steps") {
       sendLogToPanel(`Max steps (${MAX_STEPS}) reached. Stopping.`, "info");
     }
   } catch (err) {
