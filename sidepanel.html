@@ -4,63 +4,205 @@
   <meta charset="UTF-8">
   <title>Vision-Free Browser Agent</title>
   <style>
-    body { font-family: sans-serif; padding: 15px; display: flex; flex-direction: column; gap: 10px; height: 100vh; box-sizing: border-box; }
-    .input-group { display: flex; flex-direction: column; gap: 5px; }
-    label { font-size: 0.9em; font-weight: bold; }
-    input, textarea, select { width: 100%; padding: 8px; box-sizing: border-box; border: 1px solid #ccc; border-radius: 4px; }
-    textarea { flex-grow: 0; min-height: 80px; resize: vertical; }
-    .actions { display: flex; gap: 10px; }
-    button { flex: 1; padding: 10px; cursor: pointer; border: none; border-radius: 4px; font-weight: bold; }
-    #run-btn { background-color: #28a745; color: white; }
-    #stop-btn { background-color: #dc3545; color: white; }
-    button:disabled { background-color: #ccc; cursor: not-allowed; }
-    #log { flex-grow: 1; border: 1px solid #ccc; border-radius: 4px; padding: 8px; overflow-y: auto; background-color: #f8f9fa; font-family: monospace; font-size: 0.85em; white-space: pre-wrap; }
-    .hidden { display: none; }
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      margin: 0;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      height: 100vh;
+      color: #1f2937;
+      background-color: #f9fafb;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 700;
+      color: #111827;
+    }
+
+    .input-group {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    label {
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: #374151;
+    }
+
+    input,
+    textarea,
+    select {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+      font-size: 0.875rem;
+      font-family: inherit;
+      background-color: #ffffff;
+      color: #111827;
+    }
+
+    input:focus,
+    textarea:focus,
+    select:focus {
+      outline: none;
+      border-color: #2563eb;
+      box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
+    }
+
+    .model-row {
+      display: flex;
+      gap: 6px;
+      align-items: stretch;
+    }
+
+    #modelSelect {
+      flex: 1;
+      min-width: 0;
+    }
+
+    #refresh-models-btn {
+      flex: 0 0 auto;
+      white-space: nowrap;
+      background-color: #4b5563;
+      padding: 8px 10px;
+    }
+
+    textarea {
+      min-height: 84px;
+      resize: vertical;
+    }
+
+    .actions {
+      display: flex;
+      gap: 8px;
+    }
+
+    button {
+      flex: 1;
+      padding: 9px 10px;
+      border: none;
+      border-radius: 6px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+      color: #ffffff;
+      transition: opacity 0.15s ease;
+    }
+
+    button:hover:not(:disabled) {
+      opacity: 0.92;
+    }
+
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    #test-btn {
+      background-color: #2563eb;
+    }
+
+    #run-btn {
+      background-color: #16a34a;
+    }
+
+    #stop-btn {
+      background-color: #dc2626;
+    }
+
+    .log-section {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      flex: 1;
+      min-height: 140px;
+    }
+
+    #step-log {
+      flex: 1;
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+      padding: 8px 10px;
+      overflow-y: auto;
+      background-color: #ffffff;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.78rem;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .log-entry {
+      padding: 2px 0;
+      border-bottom: 1px solid #f3f4f6;
+    }
+
+    .log-entry:last-child {
+      border-bottom: none;
+    }
+
+    .log-info {
+      color: #1f2937;
+    }
+
+    .log-ok {
+      color: #15803d;
+    }
+
+    .log-error {
+      color: #b91c1c;
+    }
   </style>
 </head>
 <body>
+  <h1>OpenCode Browser Agent</h1>
+
   <div class="input-group">
-    <label for="provider">Provider</label>
-    <select id="provider">
-      <option value="ollama">Ollama (Local)</option>
-      <option value="opencode">OpenCode (Service)</option>
-    </select>
+    <label for="opencode-url">OpenCode Server URL</label>
+    <input type="text" id="opencode-url" value="http://127.0.0.1:4096" placeholder="http://127.0.0.1:4096">
   </div>
 
-  <!-- Ollama Config -->
-  <div id="ollama-config">
-    <div class="input-group">
-      <label for="ollama-url">Ollama URL</label>
-      <input type="text" id="ollama-url" value="http://localhost:11434/api/chat">
-    </div>
-    <div class="input-group">
-      <label for="model-name">Ollama Model Name</label>
-      <input type="text" id="model-name" value="qwen2.5:7b">
-    </div>
+  <div class="input-group">
+    <label for="opencode-password">Server Password</label>
+    <input type="password" id="opencode-password" placeholder="Optional (username: opencode)">
   </div>
 
-  <!-- OpenCode Config -->
-  <div id="opencode-config" class="hidden">
-    <div class="input-group">
-      <label for="opencode-url">Service URL</label>
-      <input type="text" id="opencode-url" placeholder="e.g. http://localhost:xxxx/v1">
-    </div>
-    <div class="input-group">
-      <label for="opencode-model">Model Name</label>
-      <input type="text" id="opencode-model" value="gpt-4o">
+  <div class="input-group">
+    <label for="modelSelect">Model</label>
+    <div class="model-row">
+      <select id="modelSelect">
+        <option value="">Loading models...</option>
+      </select>
+      <button id="refresh-models-btn" type="button">Refresh Models</button>
     </div>
   </div>
 
   <div class="input-group">
     <label for="goal">Goal</label>
-    <textarea id="goal" placeholder="What should the agent do?"></textarea>
+    <textarea id="goal" placeholder="Describe what the agent should do..."></textarea>
   </div>
 
   <div class="actions">
-    <button id="run-btn">Run Agent</button>
-    <button id="stop-btn" disabled>Stop</button>
+    <button id="test-btn" type="button">Test Connection</button>
+    <button id="run-btn" type="button">Run Agent</button>
+    <button id="stop-btn" type="button">Stop</button>
   </div>
-  <div id="log"></div>
+
+  <div class="log-section">
+    <label for="step-log">Step Log</label>
+    <div id="step-log" role="log" aria-live="polite"></div>
+  </div>
 
   <script src="sidepanel.js"></script>
 </body>

@@ -1,213 +1,469 @@
-// Open side panel when the extension icon is clicked
-chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
-
-let isRunning = false;
-let history = [];
-let stepCount = 0;
-let currentGoal = "";
-let currentModel = "";
-let currentUrl = "";
-let currentProvider = "";
-let currentApiKey = "";
+chrome.sidePanel
+  .setPanelBehavior({ openPanelOnActionClick: true })
+  .catch((err) => {
+    console.error("Failed to set side panel behavior:", err);
+  });
 
 const MAX_STEPS = 15;
 const HISTORY_LIMIT = 6;
+const VALID_ACTIONS = new Set(["click", "type", "scroll", "navigate", "done"]);
 
-async function runAgentLoop(tabId) {
-  isRunning = true;
-  stepCount = 0;
-  history = [];
+let isRunning = false;
+let currentSessionId = null;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sendToPanel(payload) {
+  chrome.runtime.sendMessage(payload).catch(() => {});
+}
+
+function sendLogToPanel(text, level = "info") {
+  sendToPanel({ type: "LOG", text, level });
+}
+
+function normalizeBaseUrl(url) {
+  return (url || "").trim().replace(/\/+$/, "");
+}
+
+async function opencodeFetch(baseUrl, path, password, options = {}) {
+  const cleanBase = normalizeBaseUrl(baseUrl);
+  if (!cleanBase) {
+    throw new Error("OpenCode server URL is required.");
+  }
+
+  const headers = {
+    "Content-Type": "application/json",
+    ...(options.headers || {})
+  };
+
+  if (typeof password === "string" && password.length > 0) {
+    headers["Authorization"] = `Basic ${btoa(`opencode:${password}`)}`;
+  }
+
+  const response = await fetch(`${cleanBase}${path}`, {
+    ...options,
+    headers
+  });
+
+  if (!response.ok) {
+    let snippet = "";
+    try {
+      const bodyText = await response.text();
+      snippet = bodyText.replace(/\s+/g, " ").trim().slice(0, 200);
+    } catch {
+      snippet = "";
+    }
+    throw new Error(
+      `HTTP ${response.status} ${response.statusText}${snippet ? `: ${snippet}` : ""}`
+    );
+  }
+
+  return response;
+}
+
+async function testOpenCodeConnection(url, password) {
+  try {
+    await opencodeFetch(url, "/doc", password, { method: "GET" });
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err && err.message ? err.message : String(err)
+    };
+  }
+}
+
+function normalizeModels(modelsRaw) {
+  if (Array.isArray(modelsRaw)) {
+    return modelsRaw
+      .filter((item) => item && typeof item === "object" && item.id)
+      .map((item) => ({
+        id: String(item.id),
+        name: String(item.name || item.id)
+      }));
+  }
+
+  if (modelsRaw && typeof modelsRaw === "object") {
+    return Object.entries(modelsRaw)
+      .map(([key, val]) => {
+        const id = val && typeof val === "object" && val.id ? String(val.id) : String(key);
+        const name =
+          val && typeof val === "object" && val.name ? String(val.name) : id;
+        return { id, name };
+      })
+      .filter((item) => Boolean(item.id));
+  }
+
+  return [];
+}
+
+async function fetchModels(url, password) {
+  try {
+    const response = await opencodeFetch(url, "/provider", password, {
+      method: "GET"
+    });
+    const data = await response.json();
+    const allRaw = data && Array.isArray(data.all) ? data.all : [];
+    const connectedSet = new Set(
+      data && Array.isArray(data.connected) ? data.connected.map(String) : []
+    );
+
+    const normalizedAll = allRaw
+      .filter((provider) => provider && typeof provider === "object" && provider.id)
+      .map((provider) => {
+        const id = String(provider.id);
+        return {
+          id,
+          name: String(provider.name || id),
+          models: normalizeModels(provider.models)
+        };
+      })
+      .filter((provider) => provider.models.length > 0);
+
+    let providers = normalizedAll;
+    if (connectedSet.size > 0) {
+      const connectedProviders = normalizedAll.filter((provider) =>
+        connectedSet.has(provider.id)
+      );
+      if (connectedProviders.length > 0) {
+        providers = connectedProviders;
+      }
+    }
+
+    return {
+      ok: true,
+      providers,
+      defaults: data && data.default && typeof data.default === "object" ? data.default : {}
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err && err.message ? err.message : String(err)
+    };
+  }
+}
+
+function buildPlannerPrompt(goal, snapshot, history, retryHint = "") {
+  const historyText =
+    history.length > 0
+      ? history
+          .map((item, index) => `${index + 1}. ${item}`)
+          .join("\n")
+      : "None yet.";
+
+  const parts = [
+    "<SYSTEM_RULES>",
+    "You are ONLY a vision-free browser planner.",
+    "Do NOT invoke shell, file, search, or coding tools.",
+    "Use ONLY the page snapshot below to choose the single next browser action.",
+    "Reply with STRICT JSON ONLY (no markdown, no prose outside the JSON object).",
+    "Valid JSON response shapes:",
+    '- {"action": "click", "id": 1, "reason": "short reason"}',
+    '- {"action": "type", "id": 2, "text": "hello", "reason": "short reason"}',
+    '- {"action": "scroll", "direction": "down", "reason": "short reason"}',
+    '- {"action": "navigate", "url": "https://...", "reason": "short reason"}',
+    '- {"action": "done", "summary": "what was accomplished"}',
+    "</SYSTEM_RULES>",
+    "",
+    "<GOAL>",
+    goal,
+    "</GOAL>",
+    "",
+    "<ACTION_HISTORY>",
+    historyText,
+    "</ACTION_HISTORY>",
+    "",
+    "<PAGE_SNAPSHOT>",
+    snapshot,
+    "</PAGE_SNAPSHOT>"
+  ];
+
+  if (retryHint) {
+    parts.push("", "<FORMAT_RETRY_HINT>", retryHint, "</FORMAT_RETRY_HINT>");
+  }
+
+  return parts.join("\n");
+}
+
+function extractAssistantText(data) {
+  if (!data || !Array.isArray(data.parts)) {
+    return "";
+  }
+  return data.parts
+    .filter((part) => part && part.type === "text" && typeof part.text === "string")
+    .map((part) => part.text)
+    .join("\n")
+    .trim();
+}
+
+function parseDecisionJson(rawText) {
+  if (typeof rawText !== "string" || !rawText.trim()) {
+    throw new Error("Assistant returned an empty response.");
+  }
+
+  let cleaned = rawText.trim();
+  const fenceMatch = cleaned.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fenceMatch) {
+    cleaned = fenceMatch[1].trim();
+  }
+
+  const parsed = JSON.parse(cleaned);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Decision must be a JSON object.");
+  }
+
+  const action = typeof parsed.action === "string" ? parsed.action.trim().toLowerCase() : "";
+  if (!VALID_ACTIONS.has(action)) {
+    throw new Error(`Invalid action "${parsed.action}".`);
+  }
+
+  parsed.action = action;
+  return parsed;
+}
+
+async function requestNextAction(baseUrl, sessionId, password, goal, snapshot, history, model) {
+  const sendMessage = async (retryHint = "") => {
+    const promptText = buildPlannerPrompt(goal, snapshot, history, retryHint);
+    const body = {
+      parts: [
+        {
+          type: "text",
+          text: promptText
+        }
+      ]
+    };
+    if (model && model.providerID && model.modelID) {
+      body.model = {
+        providerID: model.providerID,
+        modelID: model.modelID
+      };
+    }
+
+    const response = await opencodeFetch(
+      baseUrl,
+      `/session/${encodeURIComponent(sessionId)}/message`,
+      password,
+      {
+        method: "POST",
+        body: JSON.stringify(body)
+      }
+    );
+    const data = await response.json();
+    const rawText = extractAssistantText(data);
+    return parseDecisionJson(rawText);
+  };
 
   try {
-    while (isRunning && stepCount < MAX_STEPS) {
-      stepCount++;
-      console.log(`Step ${stepCount} starting...`);
+    return await sendMessage();
+  } catch (firstErr) {
+    sendLogToPanel(
+      `Invalid planner JSON (${firstErr.message}). Retrying once with formatting hint...`,
+      "error"
+    );
+    try {
+      return await sendMessage(
+        'Your previous reply was not valid action JSON. Return ONLY one raw JSON object with "action" set to one of: click, type, scroll, navigate, done.'
+      );
+    } catch (retryErr) {
+      throw new Error(`Failed to parse planner decision after retry: ${retryErr.message}`);
+    }
+  }
+}
 
-      // 1. Scan Page
-      const { report } = await chrome.tabs.sendMessage(tabId, { type: "SCAN_PAGE" });
-      if (!report) throw new Error("Failed to get page report.");
+function recordHistory(history, entry) {
+  history.push(entry);
+  while (history.length > HISTORY_LIMIT) {
+    history.shift();
+  }
+}
 
-      // 2. Call LLM
-      const prompt = constructPrompt(currentGoal, report, history);
-      const decision = await callLLM(currentProvider, currentModel, currentUrl, currentApiKey, prompt);
-      
-      if (!decision) throw new Error("LLM returned no decision.");
-      
-      // Log step to side panel
-      chrome.runtime.sendMessage({ 
-        type: "STEP", 
-        step: stepCount, 
-        reason: decision.reason 
-      }).catch(() => {});
+function waitForTabComplete(tabId, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    let settled = false;
 
-      // 3. Process Decision
-      const { action, id, text, direction, url, summary } = decision;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      resolve();
+    };
 
-      if (action === "done") {
-        console.log("Goal accomplished:", summary);
-        chrome.runtime.sendMessage({ type: "LOG", text: `COMPLETED: ${summary}` }).catch(() => {});
+    const onUpdated = (updatedTabId, changeInfo) => {
+      if (updatedTabId === tabId && changeInfo.status === "complete") {
+        finish();
+      }
+    };
+
+    const timer = setTimeout(finish, timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+  }).then(() => sleep(500));
+}
+
+async function runAgentLoop(tabId, goal, baseUrl, password, model) {
+  isRunning = true;
+  const history = [];
+  sendToPanel({ type: "AGENT_STATE", running: true });
+
+  try {
+    if (model && model.providerID && model.modelID) {
+      sendLogToPanel(`Using model: ${model.providerID}/${model.modelID}`);
+    }
+    sendLogToPanel(`Creating OpenCode session at ${normalizeBaseUrl(baseUrl)}...`);
+    const sessionRes = await opencodeFetch(baseUrl, "/session", password, {
+      method: "POST",
+      body: JSON.stringify({})
+    });
+    const sessionData = await sessionRes.json();
+    if (!sessionData || !sessionData.id) {
+      throw new Error("OpenCode /session response did not include a session id.");
+    }
+
+    currentSessionId = sessionData.id;
+    sendLogToPanel(`Session ready: ${currentSessionId}`, "ok");
+
+    for (let step = 1; step <= MAX_STEPS && isRunning; step += 1) {
+      const scanRes = await chrome.tabs.sendMessage(tabId, { type: "SCAN_PAGE" });
+      if (!isRunning) break;
+
+      if (!scanRes || !scanRes.ok || !scanRes.report) {
+        throw new Error(
+          scanRes && scanRes.error ? `Page scan failed: ${scanRes.error}` : "Page scan returned no report."
+        );
+      }
+
+      const decision = await requestNextAction(
+        baseUrl,
+        currentSessionId,
+        password,
+        goal,
+        scanRes.report,
+        history,
+        model
+      );
+      if (!isRunning) break;
+
+      const reason =
+        decision.action === "done"
+          ? decision.summary || "Goal completed."
+          : decision.reason || "";
+
+      sendToPanel({
+        type: "STEP",
+        step,
+        action: decision.action,
+        reason
+      });
+
+      if (decision.action === "done") {
+        sendLogToPanel(`Done: ${decision.summary || "Goal accomplished."}`, "ok");
         isRunning = false;
         break;
       }
 
-      if (action === "navigate") {
-        console.log("Navigating to:", url);
-        await chrome.tabs.update(tabId, { url });
-        
-        // Wait for page load
-        await waitForTabLoad(tabId);
-      } else {
-        // Execute action (click, type, scroll)
-        const actionObj = { type: action, id, text, direction };
-        const result = await chrome.tabs.sendMessage(tabId, { 
-          type: "EXECUTE_ACTION", 
-          action: actionObj 
-        });
-
-        if (!result.ok) throw new Error(`Action failed: ${result.error}`);
-
-        // Add to history
-        history.push({ action, reason: decision.reason });
-        if (history.length > HISTORY_LIMIT) history.shift();
-
-        // Wait for DOM/page to settle
-        await new Promise(r => setTimeout(r, 800));
+      if (decision.action === "navigate") {
+        if (!decision.url || typeof decision.url !== "string") {
+          const msg = "navigate action missing valid url.";
+          sendLogToPanel(msg, "error");
+          recordHistory(history, `navigate failed: ${msg}`);
+        } else {
+          await chrome.tabs.update(tabId, { url: decision.url });
+          await waitForTabComplete(tabId);
+          recordHistory(history, `navigate "${decision.url}" — ${reason}`);
+        }
+        continue;
       }
+
+      const execRes = await chrome.tabs.sendMessage(tabId, {
+        type: "EXECUTE_ACTION",
+        action: decision
+      });
+
+      if (!execRes || !execRes.ok) {
+        const errText = execRes && execRes.error ? execRes.error : "Unknown action error";
+        sendLogToPanel(`Action failed (${decision.action}): ${errText}`, "error");
+        recordHistory(history, `${decision.action} FAILED: ${errText}`);
+      } else {
+        const detail =
+          decision.action === "type"
+            ? `id=${decision.id} text="${decision.text ?? ""}"`
+            : decision.action === "click"
+              ? `id=${decision.id}`
+              : `direction=${decision.direction || "down"}`;
+        recordHistory(history, `${decision.action} (${detail}) — ${reason}`);
+      }
+
+      await sleep(800);
     }
 
-    if (stepCount >= MAX_STEPS && isRunning) {
-      chrome.runtime.sendMessage({ type: "LOG", text: "MAX STEPS REACHED. Stopping." }).catch(() => {});
+    if (isRunning) {
+      sendLogToPanel(`Max steps (${MAX_STEPS}) reached. Stopping.`, "info");
     }
   } catch (err) {
-    console.error("Loop error:", err);
-    let userFriendlyError = err.message;
-    if (err.message.includes("Receiving end does not exist")) {
-      userFriendlyError = "Could not connect to the page. Please REFRESH the current tab and try again.";
+    let message = err && err.message ? err.message : String(err);
+    if (message.includes("Receiving end does not exist")) {
+      message = "Could not connect to the active tab. Refresh the page and try again.";
     }
-    chrome.runtime.sendMessage({ type: "LOG", text: `ERROR: ${userFriendlyError}` }).catch(() => {});
-    isRunning = false;
+    console.error("Agent loop error:", err);
+    sendLogToPanel(`Error: ${message}`, "error");
   } finally {
     isRunning = false;
-    chrome.runtime.sendMessage({ type: "AGENT_FINISHED" }).catch(() => {});
+    currentSessionId = null;
+    sendToPanel({ type: "AGENT_STATE", running: false });
   }
-}
-
-function constructPrompt(goal, report, history) {
-  const historyStr = history.map(h => `[${h.action}] ${h.reason}`).join('\n');
-  return `
-You are a vision-free browser agent. You see the page as a text snapshot.
-Your goal is to accomplish the user's request by interacting with elements.
-
-RESTRICT YOUR RESPONSE TO STRICT JSON ONLY.
-
-Available Actions:
-- {"action": "click", "id": <number>, "reason": "<string>"}
-- {"action": "type", "id": <number>, "text": "<string>", "reason": "<string>"}
-- {"action": "scroll", "direction": "down" | "up", "reason": "<string>"}
-- {"action": "navigate", "url": "<string>", "reason": "<string>"}
-- {"action": "done", "summary": "<string>"}
-
-Current Page Snapshot:
-${report}
-
-Action History:
-${historyStr || 'No actions taken yet.'}
-
-User Goal:
-${goal}
-
-Response:
-`;
-}
-
-async function callLLM(provider, model, url, apiKey, prompt) {
-  const isOllama = provider === 'ollama';
-  
-  const body = isOllama ? {
-    model: model,
-    messages: [
-      { role: 'system', content: 'You are a helpful browser agent. Output JSON only.' },
-      { role: 'user', content: prompt }
-    ],
-    stream: false,
-    format: 'json'
-  } : {
-    model: model,
-    messages: [
-      { role: 'system', content: 'You are a helpful browser agent. Output JSON only.' },
-      { role: 'user', content: prompt }
-    ],
-    stream: false,
-    response_format: { type: "json_object" }
-  };
-
-  const headers = { 'Content-Type': 'application/json' };
-  if (!isOllama && apiKey) {
-    headers['Authorization'] = `Bearer ${apiKey}`;
-  }
-
-  const endpoint = isOllama ? url : `${url.replace(/\/$/, '')}/chat/completions`;
-
-  try {
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: headers,
-      body: JSON.stringify(body)
-    });
-
-    if (!response.ok) {
-      const errText = await response.text();
-      throw new Error(`LLM error (${response.status}): ${errText}`);
-    }
-
-    const data = await response.json();
-    
-    if (isOllama) {
-        return JSON.parse(data.message.content);
-    } else {
-        return JSON.parse(data.choices[0].message.content);
-    }
-  } catch (err) {
-    console.error("LLM call failed:", err);
-    if (err instanceof SyntaxError) {
-        console.log("Retrying LLM call due to JSON error...");
-        return await callLLM(provider, model, url, apiKey, prompt); 
-    }
-    throw err;
-  }
-}
-
-function waitForTabLoad(tabId) {
-  return new Promise((resolve) => {
-    const listener = (updatedTabId, info) => {
-      if (updatedTabId === tabId && info.status === 'complete') {
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve();
-      }
-    };
-    chrome.tabs.onUpdated.addListener(listener);
-  });
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || typeof message.type !== "string") {
+    return false;
+  }
+
+  if (message.type === "TEST_OPENCODE") {
+    testOpenCodeConnection(message.url, message.password).then(sendResponse);
+    return true;
+  }
+
+  if (message.type === "FETCH_MODELS") {
+    fetchModels(message.url, message.password).then(sendResponse);
+    return true;
+  }
+
   if (message.type === "START_AGENT") {
     if (isRunning) {
-      sendResponse({ error: "Agent is already running." });
-      return;
+      sendResponse({ ok: false, error: "Agent is already running." });
+      return false;
     }
-    currentGoal = message.goal;
-    currentModel = message.model;
-    currentUrl = message.url;
-    currentProvider = message.provider;
-    currentApiKey = message.apiKey || "";
+
+    const goal = (message.goal || "").trim();
+    const url = (message.url || "").trim();
+    const password = message.password || "";
+    const rawModel = message.model;
+    const model =
+      rawModel &&
+      typeof rawModel === "object" &&
+      typeof rawModel.providerID === "string" &&
+      rawModel.providerID &&
+      typeof rawModel.modelID === "string" &&
+      rawModel.modelID
+        ? { providerID: rawModel.providerID, modelID: rawModel.modelID }
+        : null;
+
+    if (!goal || !url) {
+      sendResponse({ ok: false, error: "Server URL and Goal are required." });
+      return false;
+    }
 
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      if (tabs[0]) {
-        runAgentLoop(tabs[0].id);
-        sendResponse({ ok: true });
-      } else {
-        sendResponse({ error: "No active tab found." });
+      const activeTab = tabs && tabs[0];
+      if (!activeTab || typeof activeTab.id !== "number") {
+        sendResponse({ ok: false, error: "No active tab found." });
+        return;
       }
+
+      sendResponse({ ok: true });
+      runAgentLoop(activeTab.id, goal, url, password, model);
     });
     return true;
   }
@@ -215,7 +471,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "STOP_AGENT") {
     console.log("STOP_AGENT received");
     isRunning = false;
+    sendLogToPanel("Stop requested. Halting agent after current operation...");
     sendResponse({ ok: true });
+    return false;
   }
+
   return false;
 });
