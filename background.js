@@ -124,105 +124,62 @@ async function testOpenCodeConnection(url, password) {
   }
 }
 
-function normalizeModels(modelsRaw) {
-  if (Array.isArray(modelsRaw)) {
-    return modelsRaw
-      .filter((item) => item && typeof item === "object" && item.id)
-      .map((item) => ({
-        id: String(item.id),
-        name: String(item.name || item.id)
-      }));
-  }
-
-  if (modelsRaw && typeof modelsRaw === "object") {
-    return Object.entries(modelsRaw)
-      .map(([key, val]) => {
-        const id = val && typeof val === "object" && val.id ? String(val.id) : String(key);
-        const name =
-          val && typeof val === "object" && val.name ? String(val.name) : id;
-        return { id, name };
-      })
-      .filter((item) => Boolean(item.id));
-  }
-
-  return [];
-}
-
-function normalizeProviders(data) {
-  let rawList = [];
-  let connectedSet = new Set();
-  let defaults = {};
-
-  if (Array.isArray(data)) {
-    rawList = data;
-  } else if (data && typeof data === "object") {
-    if (Array.isArray(data.providers)) {
-      rawList = data.providers;
-    } else if (Array.isArray(data.all)) {
-      rawList = data.all;
-    }
-    if (Array.isArray(data.connected)) {
-      connectedSet = new Set(data.connected.map(String));
-    }
-    if (data.default && typeof data.default === "object") {
-      defaults = data.default;
-    }
-  }
-
-  const normalizedAll = rawList
-    .filter((provider) => provider && typeof provider === "object" && provider.id)
-    .map((provider) => {
-      const id = String(provider.id);
-      return {
-        id,
-        name: String(provider.name || id),
-        models: normalizeModels(provider.models)
-      };
-    })
-    .filter((provider) => provider.models.length > 0);
-
-  let providers = normalizedAll;
-  if (connectedSet.size > 0) {
-    const connectedProviders = normalizedAll.filter((provider) =>
-      connectedSet.has(provider.id)
-    );
-    if (connectedProviders.length > 0) {
-      providers = connectedProviders;
-    }
-  }
-
-  return { providers, defaults };
-}
-
 async function fetchModels(url, password) {
-  const endpoints = ["/config/providers", "/provider", "/api/provider"];
-  const errors = [];
+  try {
+    const [providerRes, modelRes] = await Promise.all([
+      opencodeFetch(url, "/api/provider", password, { method: "GET" }),
+      opencodeFetch(url, "/api/model", password, { method: "GET" })
+    ]);
 
-  for (const path of endpoints) {
-    try {
-      const data = await opencodeFetch(url, path, password, { method: "GET" });
-      const normalized = normalizeProviders(data);
-      return {
-        ok: true,
-        providers: normalized.providers,
-        defaults: normalized.defaults
-      };
-    } catch (err) {
-      const statusLabel = err && err.status ? `HTTP ${err.status}` : "ERR";
-      const snippet =
-        err && err.bodySnippet
-          ? err.bodySnippet
-          : err && err.message
-            ? err.message.slice(0, 120)
-            : String(err).slice(0, 120);
-      errors.push(`${path} -> ${statusLabel}: ${snippet}`);
+    const providerList = Array.isArray(providerRes && providerRes.data)
+      ? providerRes.data
+      : Array.isArray(providerRes)
+        ? providerRes
+        : [];
+    const modelList = Array.isArray(modelRes && modelRes.data)
+      ? modelRes.data
+      : Array.isArray(modelRes)
+        ? modelRes
+        : [];
+
+    const providerMap = {};
+    for (const p of providerList) {
+      if (p && typeof p === "object" && p.id) {
+        providerMap[String(p.id)] = String(p.name || p.id);
+      }
     }
-  }
 
-  return {
-    ok: false,
-    error: errors.join(" | ")
-  };
+    const groupedMap = new Map();
+    for (const m of modelList) {
+      if (!m || typeof m !== "object" || !m.id) {
+        continue;
+      }
+      const rawProviderID = m.providerID || (m.provider && m.provider.id);
+      if (!rawProviderID) {
+        continue;
+      }
+      const providerID = String(rawProviderID);
+      if (!groupedMap.has(providerID)) {
+        groupedMap.set(providerID, {
+          id: providerID,
+          name: providerMap[providerID] || providerID,
+          models: []
+        });
+      }
+      groupedMap.get(providerID).models.push({
+        id: String(m.id),
+        name: String(m.name || m.id)
+      });
+    }
+
+    const groupedProviders = Array.from(groupedMap.values());
+    return { ok: true, providers: groupedProviders };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err && err.message ? err.message : String(err)
+    };
+  }
 }
 
 function buildPlannerPrompt(goal, snapshot, history, retryHint = "") {
