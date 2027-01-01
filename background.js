@@ -31,7 +31,7 @@ function isFallbackError(err) {
   return Boolean(err && (err.isHtml || err.status === 404));
 }
 
-async function opencodeFetch(baseUrl, path, password, options = {}) {
+async function opencodeRawFetch(baseUrl, path, password, options = {}) {
   const cleanBase = normalizeBaseUrl(baseUrl);
   if (!cleanBase) {
     throw new Error("OpenCode server URL is required.");
@@ -52,16 +52,27 @@ async function opencodeFetch(baseUrl, path, password, options = {}) {
     headers
   });
 
-  const text = await response.text();
+  const bodyText = await response.text();
+  return {
+    ok: response.ok,
+    status: response.status,
+    statusText: response.statusText,
+    bodyText
+  };
+}
+
+async function opencodeFetch(baseUrl, path, password, options = {}) {
+  const res = await opencodeRawFetch(baseUrl, path, password, options);
+  const text = res.bodyText;
   const trimmed = text.trim();
   const snippet = text.replace(/\s+/g, " ").trim().slice(0, 120);
   const isHtml = trimmed.startsWith("<");
 
-  if (!response.ok) {
+  if (!res.ok) {
     const err = new Error(
-      `HTTP ${response.status} ${response.statusText}${snippet ? `: ${snippet}` : ""}`
+      `HTTP ${res.status} ${res.statusText}${snippet ? `: ${snippet}` : ""}`
     );
-    err.status = response.status;
+    err.status = res.status;
     err.isHtml = isHtml;
     err.bodySnippet = snippet;
     throw err;
@@ -69,9 +80,9 @@ async function opencodeFetch(baseUrl, path, password, options = {}) {
 
   if (isHtml) {
     const err = new Error(
-      `Endpoint ${path} returned HTML instead of JSON (HTTP ${response.status}): ${snippet}`
+      `Endpoint ${path} returned HTML instead of JSON (HTTP ${res.status}): ${snippet}`
     );
-    err.status = response.status;
+    err.status = res.status;
     err.isHtml = true;
     err.bodySnippet = snippet;
     throw err;
@@ -85,9 +96,9 @@ async function opencodeFetch(baseUrl, path, password, options = {}) {
     return JSON.parse(text);
   } catch (parseErr) {
     const err = new Error(
-      `Invalid JSON from ${path} (HTTP ${response.status}): ${snippet}`
+      `Invalid JSON from ${path} (HTTP ${res.status}): ${snippet}`
     );
-    err.status = response.status;
+    err.status = res.status;
     err.bodySnippet = snippet;
     throw err;
   }
@@ -431,42 +442,45 @@ async function requestNextAction(
         : `Step ${step}: Sending prompt to OpenCode...`
     );
 
-    const modelObject = {
+    const modelRef = {
       providerID: model.providerID,
-      modelID: model.modelID
+      id: model.modelID
     };
-    const modelString = `${model.providerID}/${model.modelID}`;
+    const promptPath = `/api/session/${encodedId}/prompt`;
 
-    let promptRes;
-    try {
-      promptRes = await opencodeFetch(
-        baseUrl,
-        `/api/session/${encodedId}/prompt`,
-        password,
-        {
-          method: "POST",
-          body: JSON.stringify({ text: promptText, model: modelObject })
-        }
+    let res = await opencodeRawFetch(baseUrl, promptPath, password, {
+      method: "POST",
+      body: JSON.stringify({ text: promptText, model: modelRef })
+    });
+
+    sendLogToPanel(`Prompt HTTP ${res.status}: ${res.bodyText.slice(0, 250)}`);
+
+    if (
+      res.status === 400 &&
+      /model/i.test(res.bodyText) &&
+      /(unexpected|unknown|unrecognized|additional|extra|not allowed)/i.test(res.bodyText)
+    ) {
+      sendLogToPanel(
+        `Step ${step}: /prompt rejected unexpected "model" field, retrying with { "text" } only...`
       );
-    } catch (err) {
-      const errText = `${err && err.message ? err.message : ""} ${err && err.bodySnippet ? err.bodySnippet : ""}`;
-      if (err && err.status === 400 && /model/i.test(errText)) {
-        sendLogToPanel(
-          `Step ${step}: /prompt rejected object model format, retrying with "${modelString}"...`
-        );
-        promptRes = await opencodeFetch(
-          baseUrl,
-          `/api/session/${encodedId}/prompt`,
-          password,
-          {
-            method: "POST",
-            body: JSON.stringify({ text: promptText, model: modelString })
-          }
-        );
-      } else {
-        throw err;
-      }
+      res = await opencodeRawFetch(baseUrl, promptPath, password, {
+        method: "POST",
+        body: JSON.stringify({ text: promptText })
+      });
+      sendLogToPanel(`Prompt HTTP ${res.status}: ${res.bodyText.slice(0, 250)}`);
     }
+
+    if (!res.ok) {
+      throw new Error(`Prompt failed (HTTP ${res.status} ${res.statusText}): ${res.bodyText}`);
+    }
+
+    if (res.bodyText.trim().startsWith("<")) {
+      throw new Error(
+        `Endpoint ${promptPath} returned HTML instead of JSON (HTTP ${res.status}): ${res.bodyText.slice(0, 250)}`
+      );
+    }
+
+    const promptRes = res.bodyText.trim() ? JSON.parse(res.bodyText) : null;
 
     const directText = extractAssistantText(promptRes);
     const rawText = directText
@@ -539,52 +553,34 @@ async function createSession(baseUrl, password) {
 }
 
 async function setSessionModel(baseUrl, sessionId, password, model) {
+  if (!model || !model.providerID || !model.modelID) {
+    const msg = "Error: Please select a valid model from the dropdown first.";
+    sendLogToPanel(msg, "error");
+    throw new Error(msg);
+  }
+
   const modelPath = `/api/session/${encodeURIComponent(sessionId)}/model`;
-  const modelString = `${model.providerID}/${model.modelID}`;
-  const objectPayload = {
+  const modelLabel = `${model.providerID}/${model.modelID}`;
+  const payload = {
     model: {
       providerID: model.providerID,
-      modelID: model.modelID
+      id: model.modelID
     }
   };
-  const stringPayload = {
-    model: modelString
-  };
 
-  try {
-    await opencodeFetch(baseUrl, modelPath, password, {
-      method: "POST",
-      body: JSON.stringify(objectPayload)
-    });
-    sendLogToPanel(`Session model set: ${modelString}`, "ok");
+  const res = await opencodeRawFetch(baseUrl, modelPath, password, {
+    method: "POST",
+    body: JSON.stringify(payload)
+  });
+
+  if (res.ok) {
+    sendLogToPanel(`Model attached: ${modelLabel}`, "ok");
     return;
-  } catch (firstErr) {
-    const firstMsg = firstErr && firstErr.message ? firstErr.message : String(firstErr);
-    if (firstErr && firstErr.status === 400) {
-      try {
-        await opencodeFetch(baseUrl, modelPath, password, {
-          method: "POST",
-          body: JSON.stringify(stringPayload)
-        });
-        sendLogToPanel(`Session model set (string format): ${modelString}`, "ok");
-        return;
-      } catch (retryErr) {
-        const retryMsg = retryErr && retryErr.message ? retryErr.message : String(retryErr);
-        console.warn("Failed setting session model with both formats:", {
-          firstMsg,
-          retryMsg
-        });
-        sendLogToPanel(
-          `Warning: Could not set session model (object: ${firstMsg} | string: ${retryMsg}).`,
-          "error"
-        );
-        return;
-      }
-    }
-
-    console.warn("Non-fatal error setting session model:", firstMsg);
-    sendLogToPanel(`Warning: Could not set session model (${firstMsg}).`, "error");
   }
+
+  const errMsg = `Failed to attach model — HTTP ${res.status} ${res.statusText}: ${res.bodyText}`;
+  sendLogToPanel(errMsg, "error");
+  throw new Error(errMsg);
 }
 
 async function runAgentLoop(tabId, goal, baseUrl, password, model) {
@@ -594,7 +590,7 @@ async function runAgentLoop(tabId, goal, baseUrl, password, model) {
 
   try {
     if (!model || !model.providerID || !model.modelID) {
-      sendLogToPanel("Error: Please select a model from the dropdown first.", "error");
+      sendLogToPanel("Error: Please select a valid model from the dropdown first.", "error");
       return;
     }
 
