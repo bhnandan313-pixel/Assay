@@ -394,7 +394,8 @@ async function requestNextAction(
   goal,
   snapshot,
   history,
-  step
+  step,
+  model
 ) {
   const encodedId = encodeURIComponent(sessionId);
 
@@ -424,15 +425,42 @@ async function requestNextAction(
         : `Step ${step}: Sending prompt to OpenCode...`
     );
 
-    const promptRes = await opencodeFetch(
-      baseUrl,
-      `/api/session/${encodedId}/prompt`,
-      password,
-      {
-        method: "POST",
-        body: JSON.stringify({ text: promptText })
+    const modelObject = {
+      providerID: model.providerID,
+      modelID: model.modelID
+    };
+    const modelString = `${model.providerID}/${model.modelID}`;
+
+    let promptRes;
+    try {
+      promptRes = await opencodeFetch(
+        baseUrl,
+        `/api/session/${encodedId}/prompt`,
+        password,
+        {
+          method: "POST",
+          body: JSON.stringify({ text: promptText, model: modelObject })
+        }
+      );
+    } catch (err) {
+      const errText = `${err && err.message ? err.message : ""} ${err && err.bodySnippet ? err.bodySnippet : ""}`;
+      if (err && err.status === 400 && /model/i.test(errText)) {
+        sendLogToPanel(
+          `Step ${step}: /prompt rejected object model format, retrying with "${modelString}"...`
+        );
+        promptRes = await opencodeFetch(
+          baseUrl,
+          `/api/session/${encodedId}/prompt`,
+          password,
+          {
+            method: "POST",
+            body: JSON.stringify({ text: promptText, model: modelString })
+          }
+        );
+      } else {
+        throw err;
       }
-    );
+    }
 
     const directText = extractAssistantText(promptRes);
     const rawText = directText
@@ -516,28 +544,51 @@ async function createSession(baseUrl, password) {
 }
 
 async function setSessionModel(baseUrl, sessionId, password, model) {
-  if (!model || !model.providerID || !model.modelID) {
-    return;
-  }
+  const modelPath = `/api/session/${encodeURIComponent(sessionId)}/model`;
+  const modelString = `${model.providerID}/${model.modelID}`;
+  const objectPayload = {
+    model: {
+      providerID: model.providerID,
+      modelID: model.modelID
+    }
+  };
+  const stringPayload = {
+    model: modelString
+  };
+
   try {
-    await opencodeFetch(
-      baseUrl,
-      `/api/session/${encodeURIComponent(sessionId)}/model`,
-      password,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          model: {
-            providerID: model.providerID,
-            modelID: model.modelID
-          }
-        })
+    await opencodeFetch(baseUrl, modelPath, password, {
+      method: "POST",
+      body: JSON.stringify(objectPayload)
+    });
+    sendLogToPanel(`Session model set: ${modelString}`, "ok");
+    return;
+  } catch (firstErr) {
+    const firstMsg = firstErr && firstErr.message ? firstErr.message : String(firstErr);
+    if (firstErr && firstErr.status === 400) {
+      try {
+        await opencodeFetch(baseUrl, modelPath, password, {
+          method: "POST",
+          body: JSON.stringify(stringPayload)
+        });
+        sendLogToPanel(`Session model set (string format): ${modelString}`, "ok");
+        return;
+      } catch (retryErr) {
+        const retryMsg = retryErr && retryErr.message ? retryErr.message : String(retryErr);
+        console.warn("Failed setting session model with both formats:", {
+          firstMsg,
+          retryMsg
+        });
+        sendLogToPanel(
+          `Warning: Could not set session model (object: ${firstMsg} | string: ${retryMsg}).`,
+          "error"
+        );
+        return;
       }
-    );
-  } catch (err) {
-    const msg = err && err.message ? err.message : String(err);
-    console.warn("Non-fatal error setting session model:", msg);
-    sendLogToPanel(`Warning: Could not set session model (${msg}). Continuing...`, "error");
+    }
+
+    console.warn("Non-fatal error setting session model:", firstMsg);
+    sendLogToPanel(`Warning: Could not set session model (${firstMsg}).`, "error");
   }
 }
 
@@ -547,9 +598,12 @@ async function runAgentLoop(tabId, goal, baseUrl, password, model) {
   sendToPanel({ type: "AGENT_STATE", running: true });
 
   try {
-    if (model && model.providerID && model.modelID) {
-      sendLogToPanel(`Using model: ${model.providerID}/${model.modelID}`);
+    if (!model || !model.providerID || !model.modelID) {
+      sendLogToPanel("Error: Please select a model from the dropdown first.", "error");
+      return;
     }
+
+    sendLogToPanel(`Using model: ${model.providerID}/${model.modelID}`);
     sendLogToPanel(`Creating OpenCode session at ${normalizeBaseUrl(baseUrl)}...`);
     const sessionId = await createSession(baseUrl, password);
 
@@ -581,7 +635,8 @@ async function runAgentLoop(tabId, goal, baseUrl, password, model) {
         goal,
         scanRes.report,
         history,
-        step
+        step,
+        model
       );
       if (!decision || !isRunning) break;
 
