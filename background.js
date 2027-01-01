@@ -367,13 +367,19 @@ function parseDecisionJson(rawText) {
     throw new Error("Assistant returned an empty response.");
   }
 
-  let cleaned = rawText.trim();
-  const fenceMatch = cleaned.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-  if (fenceMatch) {
-    cleaned = fenceMatch[1].trim();
+  let cleaned = rawText
+    .replace(/```json\s*/gi, "")
+    .replace(/```/g, "")
+    .trim();
+
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  if (firstBrace === -1 || lastBrace === -1 || lastBrace < firstBrace) {
+    throw new Error("No JSON object found in model reply.");
   }
 
-  const parsed = JSON.parse(cleaned);
+  const jsonSubstring = cleaned.slice(firstBrace, lastBrace + 1);
+  const parsed = JSON.parse(jsonSubstring);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Decision must be a JSON object.");
   }
@@ -479,24 +485,13 @@ async function requestNextAction(
     return null;
   }
 
+  sendLogToPanel(`Model reply: ${firstRaw.slice(0, 180)}`);
+
   try {
     return parseDecisionJson(firstRaw);
   } catch (firstErr) {
-    sendLogToPanel(
-      `Invalid planner JSON (${firstErr.message}). Retrying once with formatting hint...`,
-      "error"
-    );
-    const retryRaw = await sendPrompt(
-      'Your previous reply was not valid action JSON. Return ONLY one raw JSON object with "action" set to one of: click, type, scroll, navigate, done.'
-    );
-    if (retryRaw === null || !isRunning) {
-      return null;
-    }
-    try {
-      return parseDecisionJson(retryRaw);
-    } catch (retryErr) {
-      throw new Error(`Failed to parse planner decision after retry: ${retryErr.message}`);
-    }
+    sendLogToPanel("Failed to parse JSON action from model reply", "error");
+    return null;
   }
 }
 
@@ -652,6 +647,8 @@ async function runAgentLoop(tabId, goal, baseUrl, password, model) {
         reason
       });
 
+      sendLogToPanel(`Executing: ${JSON.stringify(decision)}`);
+
       if (decision.action === "done") {
         sendLogToPanel(`Done: ${decision.summary || "Goal accomplished."}`, "ok");
         isRunning = false;
@@ -671,21 +668,34 @@ async function runAgentLoop(tabId, goal, baseUrl, password, model) {
         continue;
       }
 
-      const execRes = await chrome.tabs.sendMessage(tabId, {
-        type: "EXECUTE_ACTION",
-        action: decision
-      });
+      let execRes;
+      try {
+        execRes = await chrome.tabs.sendMessage(tabId, {
+          type: "EXECUTE_ACTION",
+          action: decision
+        });
+      } catch (sendErr) {
+        const sendErrMsg = sendErr && sendErr.message ? sendErr.message : String(sendErr);
+        sendLogToPanel(`Action result error: ${sendErrMsg}`, "error");
+        throw sendErr;
+      }
+
+      sendLogToPanel(
+        `Action result: ${JSON.stringify(execRes)}`,
+        execRes && execRes.ok ? "ok" : "error"
+      );
 
       if (!execRes || !execRes.ok) {
         const errText = execRes && execRes.error ? execRes.error : "Unknown action error";
-        sendLogToPanel(`Action failed (${decision.action}): ${errText}`, "error");
         recordHistory(history, `${decision.action} FAILED: ${errText}`);
       } else {
+        const targetId = decision.id ?? decision.elementId ?? decision.targetId;
+        const textVal = decision.text ?? decision.value ?? "";
         const detail =
           decision.action === "type"
-            ? `id=${decision.id} text="${decision.text ?? ""}"`
+            ? `id=${targetId} text="${textVal}"`
             : decision.action === "click"
-              ? `id=${decision.id}`
+              ? `id=${targetId}`
               : `direction=${decision.direction || "down"}`;
         recordHistory(history, `${decision.action} (${detail}) — ${reason}`);
       }

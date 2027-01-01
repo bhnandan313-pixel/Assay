@@ -82,13 +82,16 @@ async function executeAction(actionObj) {
     }
 
     const actionType = String(actionObj.type || actionObj.action || "").toLowerCase();
+    const targetId = actionObj.id ?? actionObj.elementId ?? actionObj.targetId;
+    const textValue = actionObj.text ?? actionObj.value ?? "";
 
     if (actionType === "navigate") {
       if (typeof actionObj.url !== "string" || !actionObj.url.trim()) {
         return { ok: false, error: "navigate action requires a non-empty url." };
       }
-      window.location.href = actionObj.url.trim();
-      return { ok: true };
+      const nextUrl = actionObj.url.trim();
+      window.location.href = nextUrl;
+      return { ok: true, detail: `Navigated to ${nextUrl}` };
     }
 
     if (!window.agentCursor) {
@@ -98,25 +101,25 @@ async function executeAction(actionObj) {
     if (actionType === "scroll") {
       const direction = actionObj.direction === "up" ? "up" : "down";
       await window.agentCursor.scroll(direction);
-      return { ok: true };
+      return { ok: true, detail: `Scrolled ${direction}` };
     }
 
     if (actionType === "click") {
-      const el = document.querySelector(`[data-agent-id="${actionObj.id}"]`);
+      const el = document.querySelector(`[data-agent-id="${targetId}"]`);
       if (!el) {
-        return { ok: false, error: `Element with data-agent-id="${actionObj.id}" not found.` };
+        return { ok: false, error: `Element with data-agent-id="${targetId}" not found.` };
       }
       await window.agentCursor.click(el, actionObj.label || "Clicking...");
-      return { ok: true };
+      return { ok: true, detail: `Clicked element ${targetId} (${el.tagName.toLowerCase()})` };
     }
 
     if (actionType === "type") {
-      const el = document.querySelector(`[data-agent-id="${actionObj.id}"]`);
+      const el = document.querySelector(`[data-agent-id="${targetId}"]`);
       if (!el) {
-        return { ok: false, error: `Element with data-agent-id="${actionObj.id}" not found.` };
+        return { ok: false, error: `Element with data-agent-id="${targetId}" not found.` };
       }
-      await window.agentCursor.type(el, actionObj.text ?? "");
-      return { ok: true };
+      await window.agentCursor.type(el, textValue);
+      return { ok: true, detail: `Typed into element ${targetId} (${el.tagName.toLowerCase()})` };
     }
 
     return { ok: false, error: `Unsupported action: ${actionType || "(empty)"}` };
