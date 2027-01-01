@@ -6,7 +6,44 @@ chrome.sidePanel
 
 const MAX_STEPS = 15;
 const HISTORY_LIMIT = 6;
-const VALID_ACTIONS = new Set(["click", "type", "scroll", "navigate", "done"]);
+const ACTION_ALIASES = {
+  goto: "navigate",
+  open: "navigate",
+  contextmenu: "rightclick",
+  key: "press",
+  scrollintoview: "scroll_to"
+};
+const VALID_ACTIONS = new Set([
+  "click",
+  "dblclick",
+  "rightclick",
+  "hover",
+  "focus",
+  "drag",
+  "type",
+  "fill",
+  "clear",
+  "press",
+  "select",
+  "check",
+  "uncheck",
+  "scroll",
+  "scroll_to",
+  "read",
+  "get",
+  "is",
+  "navigate",
+  "back",
+  "forward",
+  "reload",
+  "open_tab",
+  "switch_tab",
+  "close_tab",
+  "wait",
+  "wait_url",
+  "done",
+  "fail"
+]);
 
 let isRunning = false;
 let currentSessionId = null;
@@ -193,7 +230,7 @@ async function fetchModels(url, password) {
   }
 }
 
-function buildPlannerPrompt(goal, snapshot, history, retryHint = "") {
+function buildPlannerPrompt(goal, context, history, retryHint = "") {
   const historyText =
     history.length > 0
       ? history
@@ -201,31 +238,66 @@ function buildPlannerPrompt(goal, snapshot, history, retryHint = "") {
           .join("\n")
       : "None yet.";
 
+  const tabInfo = context.currentTab || {};
+  const scrollInfo = context.scroll || {};
+  const openTabsText =
+    Array.isArray(context.openTabs) && context.openTabs.length > 0
+      ? context.openTabs.join("\n")
+      : "(unavailable)";
+  const lastActionText = context.lastActionText || "None yet.";
+  const excerptText = context.textExcerpt || "(empty)";
+  const snapshotText = context.snapshot || "(no interactive elements)";
+
   const parts = [
     "<SYSTEM_RULES>",
     "You are ONLY a vision-free browser planner.",
-    "Do NOT invoke shell, file, search, or coding tools.",
-    "Use ONLY the page snapshot below to choose the single next browser action.",
-    "Reply with STRICT JSON ONLY (no markdown, no prose outside the JSON object).",
-    "Valid JSON response shapes:",
-    '- {"action": "click", "id": 1, "reason": "short reason"}',
-    '- {"action": "type", "id": 2, "text": "hello", "reason": "short reason"}',
-    '- {"action": "scroll", "direction": "down", "reason": "short reason"}',
-    '- {"action": "navigate", "url": "https://...", "reason": "short reason"}',
-    '- {"action": "done", "summary": "what was accomplished"}',
+    "Reply with STRICT SINGLE JSON OBJECT ONLY (no prose, no markdown fences, no tool calls).",
+    "",
+    "Available actions:",
+    '- Mouse: click {id, button?, modifiers?}, dblclick {id}, rightclick {id}, hover {id}, focus {id}, drag {sourceId, targetId}',
+    '- Text/Forms: type {id, text, clear?, submit?}, fill {id, text, submit?}, clear {id}, press {key, id?}, select {id, value|label}, check {id}, uncheck {id}',
+    '- Scroll: scroll {direction: "down"|"up"|"left"|"right"|"top"|"bottom", amount?, id?}, scroll_to {id}',
+    '- Read/Check: read {}, get {property: "text"|"value"|"html"|"url"|"title"|"href"|"attr"|"checked"|"disabled", id?, attrName?}, is {state: "visible"|"enabled"|"disabled"|"checked"|"focused"|"editable", id}',
+    '- Navigation: navigate {url}, back {}, forward {}, reload {}',
+    '- Tabs: open_tab {url?}, switch_tab {tabId}, close_tab {tabId?}',
+    '- Timing/Finish: wait {ms? | text? | selector? | id? | gone? | url?, timeout?}, wait_url {pattern, timeout?}, done {summary}, fail {reason}',
+    'Include a short "reason" string in action objects.',
+    "",
+    "Rules:",
+    "1. Element IDs expire after every action — only use IDs from the latest scan.",
+    "2. Never invoke shell, file, or external tools; respond with ONLY one JSON object.",
+    "3. Never report done until the page/action result actually confirms the goal succeeded (if type failed or LAST ACTION returned ok: false, fix it or try a different strategy instead of declaring done).",
+    "4. If an element is covered by a cookie banner/modal/popup, dismiss the covering element first.",
+    "5. Stop on sensitive actions (real purchases, deleting data, sending irreversible messages, entering passwords) unless explicitly instructed, returning done with a note asking the user to confirm/complete it.",
     "</SYSTEM_RULES>",
     "",
     "<GOAL>",
     goal,
     "</GOAL>",
     "",
-    "<ACTION_HISTORY>",
-    historyText,
-    "</ACTION_HISTORY>",
+    "<CURRENT_TAB>",
+    `[${tabInfo.id ?? "?"}] ${tabInfo.title || ""} | ${tabInfo.url || ""} | scroll y=${scrollInfo.y ?? 0}/${scrollInfo.maxY ?? 0} (${scrollInfo.viewportW ?? 0}x${scrollInfo.viewportH ?? 0})`,
+    "</CURRENT_TAB>",
     "",
-    "<PAGE_SNAPSHOT>",
-    snapshot,
-    "</PAGE_SNAPSHOT>"
+    "<OPEN_TABS>",
+    openTabsText,
+    "</OPEN_TABS>",
+    "",
+    "<LAST_ACTION_AND_RESULT>",
+    lastActionText,
+    "</LAST_ACTION_AND_RESULT>",
+    "",
+    "<RECENT_HISTORY>",
+    historyText,
+    "</RECENT_HISTORY>",
+    "",
+    "<PAGE_TEXT_EXCERPT>",
+    excerptText,
+    "</PAGE_TEXT_EXCERPT>",
+    "",
+    "<INTERACTIVE_ELEMENTS>",
+    snapshotText,
+    "</INTERACTIVE_ELEMENTS>"
   ];
 
   if (retryHint) {
@@ -428,9 +500,12 @@ function parseDecisionJson(rawText) {
     throw new Error("Decision must be a JSON object.");
   }
 
-  const action = typeof parsed.action === "string" ? parsed.action.trim().toLowerCase() : "";
+  const rawAction = typeof (parsed.action ?? parsed.type) === "string"
+    ? String(parsed.action ?? parsed.type).trim().toLowerCase()
+    : "";
+  const action = ACTION_ALIASES[rawAction] || rawAction;
   if (!VALID_ACTIONS.has(action)) {
-    throw new Error(`Invalid action "${parsed.action}".`);
+    throw new Error(`Invalid action "${parsed.action ?? parsed.type}".`);
   }
 
   parsed.action = action;
@@ -613,9 +688,69 @@ async function setSessionModel(baseUrl, sessionId, password, model) {
   throw new Error(errMsg);
 }
 
-async function runAgentLoop(tabId, goal, baseUrl, password, model) {
+function isRestrictedUrl(url) {
+  if (!url || typeof url !== "string") return false;
+  return /^(chrome|chrome-extension|edge|about|devtools|view-source):/i.test(url) ||
+    /^https:\/\/chromewebstore\.google\.com/i.test(url) ||
+    /^https:\/\/chrome\.google\.com\/webstore/i.test(url);
+}
+
+function isAllowedNavUrl(url) {
+  if (!url || typeof url !== "string") return false;
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+async function interruptibleSleep(ms) {
+  const capped = Math.min(Math.max(0, Number(ms) || 0), 10000);
+  const end = Date.now() + capped;
+  while (Date.now() < end && isRunning) {
+    await sleep(Math.min(200, end - Date.now()));
+  }
+  return isRunning;
+}
+
+async function waitForUrlPattern(tabId, pattern, timeoutMs = 10000) {
+  const capped = Math.min(Math.max(200, Number(timeoutMs) || 10000), 10000);
+  const deadline = Date.now() + capped;
+  while (Date.now() < deadline && isRunning) {
+    const tab = await chrome.tabs.get(tabId);
+    const currentUrl = tab && tab.url ? tab.url : "";
+    if (currentUrl.includes(pattern)) {
+      return { ok: true, detail: `URL matched "${pattern}": ${currentUrl}` };
+    }
+    await interruptibleSleep(250);
+  }
+  if (!isRunning) {
+    return { ok: false, error: "Stopped by user." };
+  }
+  return { ok: false, error: `wait_url timed out waiting for "${pattern}"` };
+}
+
+async function getOpenTabsSummary(windowId, targetTabId) {
+  try {
+    const tabs = await chrome.tabs.query({ windowId });
+    return tabs.slice(0, 15).map((t) => {
+      const marker = t.id === targetTabId ? "[ACTIVE] " : "";
+      return `${marker}[${t.id}] ${String(t.title || "").slice(0, 50)} | ${String(t.url || "").slice(0, 90)}`;
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function runAgentLoop(initialTabId, goal, baseUrl, password, model) {
   isRunning = true;
+  let targetTabId = initialTabId;
   const history = [];
+  let lastActionText = "None yet.";
+  let lastFailedKey = "";
+  let consecutiveFailCount = 0;
+
   sendToPanel({ type: "AGENT_STATE", running: true });
 
   try {
@@ -634,27 +769,72 @@ async function runAgentLoop(tabId, goal, baseUrl, password, model) {
     await setSessionModel(baseUrl, currentSessionId, password, model);
 
     for (let step = 1; step <= MAX_STEPS && isRunning; step += 1) {
-      sendLogToPanel(`Step ${step}: Scanning page...`);
-      const scanRes = await chrome.tabs.sendMessage(tabId, { type: "SCAN_PAGE" });
-      if (!isRunning) break;
+      let currentTab;
+      try {
+        currentTab = await chrome.tabs.get(targetTabId);
+      } catch {
+        throw new Error(`Target tab (${targetTabId}) was closed.`);
+      }
 
-      if (!scanRes || !scanRes.ok || !scanRes.report) {
-        throw new Error(
-          scanRes && scanRes.error ? `Page scan failed: ${scanRes.error}` : "Page scan returned no report."
+      const openTabs = await getOpenTabsSummary(currentTab.windowId, targetTabId);
+      let scanRes = null;
+
+      if (isRestrictedUrl(currentTab.url)) {
+        sendLogToPanel(`Step ${step}: Tab URL is restricted (${currentTab.url}); skipping DOM scan.`);
+        scanRes = {
+          ok: false,
+          url: currentTab.url,
+          title: currentTab.title || "",
+          scroll: { x: 0, y: 0, maxX: 0, maxY: 0, viewportW: 0, viewportH: 0 },
+          textExcerpt: "(Restricted browser page — use navigate or open_tab to go to an http/https URL.)",
+          report: "(Restricted page: no interactive DOM elements accessible.)"
+        };
+      } else {
+        sendLogToPanel(`Step ${step}: Scanning page...`);
+        try {
+          scanRes = await chrome.tabs.sendMessage(targetTabId, { type: "SCAN_PAGE" });
+        } catch (scanErr) {
+          const msg = scanErr && scanErr.message ? scanErr.message : String(scanErr);
+          if (msg.includes("Receiving end does not exist")) {
+            throw new Error("Could not connect to the target tab. Refresh the page and try again.");
+          }
+          throw scanErr;
+        }
+        if (!isRunning) break;
+
+        if (!scanRes || !scanRes.ok || !scanRes.report) {
+          throw new Error(
+            scanRes && scanRes.error ? `Page scan failed: ${scanRes.error}` : "Page scan returned no report."
+          );
+        }
+
+        const elementCount = Array.isArray(scanRes.elements)
+          ? scanRes.elements.length
+          : (scanRes.report.match(/^\[\d+\]/gm) || []).length;
+        sendLogToPanel(
+          `Step ${step}: Found ${elementCount} interactive element${elementCount === 1 ? "" : "s"}.`
         );
       }
 
-      const elementCount = (scanRes.report.match(/^\[\d+\]/gm) || []).length;
-      sendLogToPanel(
-        `Step ${step}: Found ${elementCount} interactive element${elementCount === 1 ? "" : "s"}.`
-      );
+      const context = {
+        currentTab: {
+          id: targetTabId,
+          title: scanRes.title || currentTab.title || "",
+          url: scanRes.url || currentTab.url || ""
+        },
+        scroll: scanRes.scroll || {},
+        openTabs,
+        lastActionText,
+        textExcerpt: scanRes.textExcerpt || "",
+        snapshot: scanRes.report || ""
+      };
 
       const decision = await requestNextAction(
         baseUrl,
         currentSessionId,
         password,
         goal,
-        scanRes.report,
+        context,
         history,
         step,
         model
@@ -664,7 +844,9 @@ async function runAgentLoop(tabId, goal, baseUrl, password, model) {
       const reason =
         decision.action === "done"
           ? decision.summary || "Goal completed."
-          : decision.reason || "";
+          : decision.action === "fail"
+            ? decision.reason || "Goal failed."
+            : decision.reason || "";
 
       sendToPanel({
         type: "STEP",
@@ -681,29 +863,110 @@ async function runAgentLoop(tabId, goal, baseUrl, password, model) {
         break;
       }
 
-      if (decision.action === "navigate") {
-        if (!decision.url || typeof decision.url !== "string") {
-          const msg = "navigate action missing valid url.";
-          sendLogToPanel(msg, "error");
-          recordHistory(history, `navigate failed: ${msg}`);
-        } else {
-          await chrome.tabs.update(tabId, { url: decision.url });
-          await waitForTabComplete(tabId);
-          recordHistory(history, `navigate "${decision.url}" — ${reason}`);
-        }
-        continue;
+      if (decision.action === "fail") {
+        sendLogToPanel(`Failed: ${decision.reason || "Agent reported failure."}`, "error");
+        isRunning = false;
+        break;
       }
 
       let execRes;
-      try {
-        execRes = await chrome.tabs.sendMessage(tabId, {
-          type: "EXECUTE_ACTION",
-          action: decision
-        });
-      } catch (sendErr) {
-        const sendErrMsg = sendErr && sendErr.message ? sendErr.message : String(sendErr);
-        sendLogToPanel(`Action result error: ${sendErrMsg}`, "error");
-        throw sendErr;
+      const act = decision.action;
+
+      if (act === "navigate") {
+        if (!isAllowedNavUrl(decision.url)) {
+          execRes = { ok: false, error: `Blocked or invalid URL scheme: "${decision.url}". Only http:// and https:// are allowed.` };
+        } else {
+          await chrome.tabs.update(targetTabId, { url: decision.url.trim() });
+          await waitForTabComplete(targetTabId, 12000);
+          execRes = { ok: true, detail: `Navigated to ${decision.url.trim()}` };
+        }
+      } else if (act === "back") {
+        await chrome.tabs.goBack(targetTabId);
+        await waitForTabComplete(targetTabId, 12000);
+        execRes = { ok: true, detail: "Navigated back" };
+      } else if (act === "forward") {
+        await chrome.tabs.goForward(targetTabId);
+        await waitForTabComplete(targetTabId, 12000);
+        execRes = { ok: true, detail: "Navigated forward" };
+      } else if (act === "reload") {
+        await chrome.tabs.reload(targetTabId);
+        await waitForTabComplete(targetTabId, 12000);
+        execRes = { ok: true, detail: "Reloaded tab" };
+      } else if (act === "open_tab") {
+        const createOpts = { active: true };
+        if (decision.url) {
+          if (!isAllowedNavUrl(decision.url)) {
+            execRes = { ok: false, error: `Blocked or invalid URL scheme: "${decision.url}".` };
+          } else {
+            createOpts.url = decision.url.trim();
+          }
+        }
+        if (!execRes) {
+          const newTab = await chrome.tabs.create(createOpts);
+          targetTabId = newTab.id;
+          if (createOpts.url) {
+            await waitForTabComplete(targetTabId, 12000);
+          }
+          execRes = { ok: true, detail: `Opened tab [${targetTabId}]${createOpts.url ? ` at ${createOpts.url}` : ""}` };
+        }
+      } else if (act === "switch_tab") {
+        const nextTabId = Number(decision.tabId ?? decision.id);
+        if (!Number.isFinite(nextTabId)) {
+          execRes = { ok: false, error: "switch_tab requires a numeric tabId." };
+        } else {
+          await chrome.tabs.update(nextTabId, { active: true });
+          targetTabId = nextTabId;
+          execRes = { ok: true, detail: `Switched to tab [${targetTabId}]` };
+        }
+      } else if (act === "close_tab") {
+        const closeId = decision.tabId !== undefined ? Number(decision.tabId) : targetTabId;
+        if (!Number.isFinite(closeId)) {
+          execRes = { ok: false, error: "close_tab received invalid tabId." };
+        } else {
+          const tabToClose = await chrome.tabs.get(closeId);
+          const windowTabs = await chrome.tabs.query({ windowId: tabToClose.windowId });
+          await chrome.tabs.remove(closeId);
+          if (closeId === targetTabId) {
+            const fallback = windowTabs.find((t) => t.id !== closeId);
+            if (!fallback) {
+              sendLogToPanel("Action result: Closed last tab. Stopping agent.", "info");
+              isRunning = false;
+              break;
+            }
+            targetTabId = fallback.id;
+            await chrome.tabs.update(targetTabId, { active: true });
+          }
+          execRes = { ok: true, detail: `Closed tab [${closeId}], active target is [${targetTabId}]` };
+        }
+      } else if (act === "wait_url" || (act === "wait" && decision.url)) {
+        const pattern = String(decision.pattern ?? decision.url ?? "");
+        execRes = await waitForUrlPattern(targetTabId, pattern, decision.timeout || 10000);
+      } else if (
+        act === "wait" &&
+        decision.ms !== undefined &&
+        !decision.text &&
+        !decision.selector &&
+        !decision.id &&
+        !decision.gone
+      ) {
+        const ok = await interruptibleSleep(decision.ms);
+        execRes = ok ? { ok: true, detail: `Waited ${Math.min(Math.max(0, Number(decision.ms) || 0), 10000)}ms` } : { ok: false, error: "Stopped by user." };
+      } else if (isRestrictedUrl(currentTab.url)) {
+        execRes = {
+          ok: false,
+          error: `Cannot execute "${act}" on restricted page (${currentTab.url}). Use navigate or open_tab.`
+        };
+      } else {
+        try {
+          execRes = await chrome.tabs.sendMessage(targetTabId, {
+            type: "EXECUTE_ACTION",
+            action: decision
+          });
+        } catch (sendErr) {
+          const sendErrMsg = sendErr && sendErr.message ? sendErr.message : String(sendErr);
+          sendLogToPanel(`Action result error: ${sendErrMsg}`, "error");
+          throw sendErr;
+        }
       }
 
       sendLogToPanel(
@@ -711,22 +974,30 @@ async function runAgentLoop(tabId, goal, baseUrl, password, model) {
         execRes && execRes.ok ? "ok" : "error"
       );
 
+      const actionKey = JSON.stringify({ ...decision, reason: undefined });
       if (!execRes || !execRes.ok) {
         const errText = execRes && execRes.error ? execRes.error : "Unknown action error";
-        recordHistory(history, `${decision.action} FAILED: ${errText}`);
+        if (actionKey === lastFailedKey) {
+          consecutiveFailCount += 1;
+        } else {
+          lastFailedKey = actionKey;
+          consecutiveFailCount = 1;
+        }
+        const loopWarning =
+          consecutiveFailCount >= 2
+            ? "\nWARNING: This exact action has failed 2+ times in a row. Choose a DIFFERENT approach or strategy."
+            : "";
+        lastActionText = `action=${JSON.stringify(decision)}\nresult=FAILED: ${errText}${loopWarning}`;
+        recordHistory(history, `${act} FAILED: ${errText}`);
       } else {
-        const targetId = decision.id ?? decision.elementId ?? decision.targetId;
-        const textVal = decision.text ?? decision.value ?? "";
-        const detail =
-          decision.action === "type"
-            ? `id=${targetId} text="${textVal}"`
-            : decision.action === "click"
-              ? `id=${targetId}`
-              : `direction=${decision.direction || "down"}`;
-        recordHistory(history, `${decision.action} (${detail}) — ${reason}`);
+        lastFailedKey = "";
+        consecutiveFailCount = 0;
+        const detail = execRes.detail || "ok";
+        lastActionText = `action=${JSON.stringify(decision)}\nresult=OK: ${detail}`;
+        recordHistory(history, `${act}: ${detail} — ${reason}`);
       }
 
-      await sleep(800);
+      await interruptibleSleep(600);
     }
 
     if (isRunning) {
