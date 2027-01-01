@@ -245,9 +245,26 @@ function extractAssistantText(payload) {
       ? payload.data
       : payload;
 
+  const role = typeof obj.role === "string" ? obj.role.toLowerCase() : "";
+  const type = typeof obj.type === "string" ? obj.type.toLowerCase() : "";
+  if (
+    role === "user" ||
+    type === "user" ||
+    type === "idle" ||
+    type === "reasoning" ||
+    type === "thinking"
+  ) {
+    return "";
+  }
+
   if (Array.isArray(obj.parts)) {
     const joined = obj.parts
-      .filter((part) => part && part.type === "text" && typeof part.text === "string")
+      .filter(
+        (part) =>
+          part &&
+          part.type === "text" &&
+          typeof part.text === "string"
+      )
       .map((part) => part.text)
       .join("\n")
       .trim();
@@ -264,11 +281,35 @@ function extractAssistantText(payload) {
 
   if (Array.isArray(obj.content)) {
     const joined = obj.content
-      .filter((part) => part && part.type === "text" && typeof part.text === "string")
-      .map((part) => part.text)
+      .filter((part) => {
+        if (typeof part === "string") return true;
+        if (!part || typeof part !== "object") return false;
+        const pType = typeof part.type === "string" ? part.type.toLowerCase() : "";
+        if (pType === "reasoning" || pType === "thinking") return false;
+        return (!pType || pType === "text") && typeof part.text === "string";
+      })
+      .map((part) => (typeof part === "string" ? part : part.text))
       .join("\n")
       .trim();
     if (joined) return joined;
+  }
+
+  if (typeof obj.output === "string" && obj.output.trim()) {
+    return obj.output.trim();
+  }
+
+  if (Array.isArray(obj.output)) {
+    for (const item of obj.output) {
+      const nested = extractAssistantText(item);
+      if (nested) return nested;
+    }
+  } else if (obj.output && typeof obj.output === "object") {
+    const nested = extractAssistantText(obj.output);
+    if (nested) return nested;
+  }
+
+  if (typeof obj.message === "string" && obj.message.trim()) {
+    return obj.message.trim();
   }
 
   if (obj.message && typeof obj.message === "object") {
@@ -288,89 +329,81 @@ function getMessageList(res) {
   return [];
 }
 
-function isAssistantMessage(msg) {
-  if (!msg || typeof msg !== "object") {
-    return false;
-  }
-  const role = msg.role || (msg.info && msg.info.role) || "";
-  return String(role).toLowerCase() === "assistant";
-}
-
-function getMessageId(msg) {
-  if (!msg || typeof msg !== "object") {
-    return "";
-  }
-  return String(msg.id || (msg.info && msg.info.id) || "");
-}
-
-function isMessageComplete(msg) {
-  if (!msg || typeof msg !== "object") {
-    return false;
-  }
-  const status = typeof msg.status === "string" ? msg.status.toLowerCase() : "";
-  if (status === "streaming" || status === "pending" || status === "running") {
-    return false;
-  }
-  if (msg.info && msg.info.time && !msg.info.time.completed && !msg.info.finish) {
-    return false;
-  }
-  return true;
-}
-
 async function pollForAssistantReply(
   baseUrl,
   sessionId,
   password,
-  seenIds,
-  prevCount,
+  existingIds,
   timeoutMs = 30000
 ) {
   const deadline = Date.now() + timeoutMs;
   const messagePath = `/api/session/${encodeURIComponent(sessionId)}/message`;
-  let lastPollResponse = null;
+  let latestNewItems = [];
 
   sendLogToPanel("Waiting for model reply...");
 
   while (Date.now() < deadline) {
     if (!isRunning) {
-      break;
+      throw new Error("Stopped by user.");
     }
 
     await sleep(1000);
     if (!isRunning) {
-      break;
+      throw new Error("Stopped by user.");
     }
 
     const res = await opencodeFetch(baseUrl, messagePath, password, {
       method: "GET"
     });
-    lastPollResponse = res;
-    const messages = getMessageList(res);
+    const items = getMessageList(res);
+    const newItems = items
+      .filter((m) => m && m.id && !existingIds.has(m.id))
+      .sort((a, b) => {
+        const tA = a && a.time && typeof a.time.created === "number" ? a.time.created : 0;
+        const tB = b && b.time && typeof b.time.created === "number" ? b.time.created : 0;
+        return tB - tA;
+      });
 
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
-      const msg = messages[i];
-      if (!isAssistantMessage(msg)) {
+    latestNewItems = newItems;
+
+    const idleItem = newItems.find((m) => m.type === "idle");
+    if (!idleItem) {
+      continue;
+    }
+
+    if (idleItem.outcome && idleItem.outcome !== "succeeded") {
+      throw new Error(`OpenCode turn failed: ${JSON.stringify(idleItem)}`);
+    }
+
+    for (const msg of newItems) {
+      if (msg.type === "idle") {
         continue;
       }
-      const msgId = getMessageId(msg);
-      const isNew = msgId ? !seenIds.has(msgId) : i >= prevCount;
-      if (!isNew || !isMessageComplete(msg)) {
+      const role = typeof msg.role === "string" ? msg.role.toLowerCase() : "";
+      const type = typeof msg.type === "string" ? msg.type.toLowerCase() : "";
+      if (
+        role === "user" ||
+        type === "user" ||
+        type === "reasoning" ||
+        type === "thinking"
+      ) {
         continue;
       }
+
       const text = extractAssistantText(msg);
       if (text) {
         return text;
       }
     }
+
+    throw new Error(
+      `Turn succeeded but could not extract assistant text. Raw newItems: ${JSON.stringify(newItems).slice(0, 1500)}`
+    );
   }
 
-  if (!isRunning) {
-    return null;
-  }
-
-  const snippet = JSON.stringify(lastPollResponse).slice(0, 200);
-  sendLogToPanel(`Polling timed out (30s). Last /message response: ${snippet}`, "error");
-  throw new Error(`Timed out waiting for assistant reply. Last /message response: ${snippet}`);
+  throw new Error(
+    `Polling timed out (30s). Raw newItems: ${JSON.stringify(latestNewItems).slice(0, 1200)}`
+  );
 }
 
 function parseDecisionJson(rawText) {
@@ -419,8 +452,7 @@ async function requestNextAction(
   const sendPrompt = async (retryHint = "") => {
     const promptText = buildPlannerPrompt(goal, snapshot, history, retryHint);
 
-    let seenIds = new Set();
-    let prevCount = 0;
+    let existingIds = new Set();
     try {
       const existingRes = await opencodeFetch(
         baseUrl,
@@ -429,11 +461,9 @@ async function requestNextAction(
         { method: "GET" }
       );
       const existingList = getMessageList(existingRes);
-      prevCount = existingList.length;
-      seenIds = new Set(existingList.map(getMessageId).filter(Boolean));
+      existingIds = new Set(existingList.filter((m) => m && m.id).map((m) => m.id));
     } catch {
-      seenIds = new Set();
-      prevCount = 0;
+      existingIds = new Set();
     }
 
     sendLogToPanel(
@@ -485,7 +515,7 @@ async function requestNextAction(
     const directText = extractAssistantText(promptRes);
     const rawText = directText
       ? directText
-      : await pollForAssistantReply(baseUrl, sessionId, password, seenIds, prevCount, 30000);
+      : await pollForAssistantReply(baseUrl, sessionId, password, existingIds, 30000);
 
     if (rawText === null) {
       return null;
