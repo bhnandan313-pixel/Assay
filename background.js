@@ -224,15 +224,128 @@ function buildPlannerPrompt(goal, snapshot, history, retryHint = "") {
   return parts.join("\n");
 }
 
-function extractAssistantText(data) {
-  if (!data || !Array.isArray(data.parts)) {
+function extractAssistantText(payload) {
+  if (!payload || typeof payload !== "object") {
+    return typeof payload === "string" ? payload.trim() : "";
+  }
+
+  const obj =
+    payload.data && typeof payload.data === "object" && !Array.isArray(payload.data)
+      ? payload.data
+      : payload;
+
+  if (Array.isArray(obj.parts)) {
+    const joined = obj.parts
+      .filter((part) => part && part.type === "text" && typeof part.text === "string")
+      .map((part) => part.text)
+      .join("\n")
+      .trim();
+    if (joined) return joined;
+  }
+
+  if (typeof obj.text === "string" && obj.text.trim()) {
+    return obj.text.trim();
+  }
+
+  if (typeof obj.content === "string" && obj.content.trim()) {
+    return obj.content.trim();
+  }
+
+  if (Array.isArray(obj.content)) {
+    const joined = obj.content
+      .filter((part) => part && part.type === "text" && typeof part.text === "string")
+      .map((part) => part.text)
+      .join("\n")
+      .trim();
+    if (joined) return joined;
+  }
+
+  if (obj.message && typeof obj.message === "object") {
+    return extractAssistantText(obj.message);
+  }
+
+  return "";
+}
+
+function getMessageList(res) {
+  if (Array.isArray(res && res.data)) {
+    return res.data;
+  }
+  if (Array.isArray(res)) {
+    return res;
+  }
+  return [];
+}
+
+function isAssistantMessage(msg) {
+  if (!msg || typeof msg !== "object") {
+    return false;
+  }
+  const role = msg.role || (msg.info && msg.info.role) || "";
+  return String(role).toLowerCase() === "assistant";
+}
+
+function getMessageId(msg) {
+  if (!msg || typeof msg !== "object") {
     return "";
   }
-  return data.parts
-    .filter((part) => part && part.type === "text" && typeof part.text === "string")
-    .map((part) => part.text)
-    .join("\n")
-    .trim();
+  return String(msg.id || (msg.info && msg.info.id) || "");
+}
+
+function isMessageComplete(msg) {
+  if (!msg || typeof msg !== "object") {
+    return false;
+  }
+  const status = typeof msg.status === "string" ? msg.status.toLowerCase() : "";
+  if (status === "streaming" || status === "pending" || status === "running") {
+    return false;
+  }
+  if (msg.info && msg.info.time && !msg.info.time.completed && !msg.info.finish) {
+    return false;
+  }
+  return true;
+}
+
+async function pollForAssistantReply(
+  baseUrl,
+  sessionId,
+  password,
+  seenIds,
+  prevCount,
+  timeoutMs = 30000
+) {
+  const deadline = Date.now() + timeoutMs;
+  const messagePath = `/api/session/${encodeURIComponent(sessionId)}/message`;
+
+  while (Date.now() < deadline && isRunning) {
+    await sleep(1000);
+    if (!isRunning) {
+      throw new Error("Agent stopped while waiting for OpenCode reply.");
+    }
+
+    const res = await opencodeFetch(baseUrl, messagePath, password, {
+      method: "GET"
+    });
+    const messages = getMessageList(res);
+
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i];
+      if (!isAssistantMessage(msg)) {
+        continue;
+      }
+      const msgId = getMessageId(msg);
+      const isNew = msgId ? !seenIds.has(msgId) : i >= prevCount;
+      if (!isNew || !isMessageComplete(msg)) {
+        continue;
+      }
+      const text = extractAssistantText(msg);
+      if (text) {
+        return text;
+      }
+    }
+  }
+
+  throw new Error("Timed out waiting for assistant reply from OpenCode.");
 }
 
 function parseDecisionJson(rawText) {
@@ -262,53 +375,64 @@ function parseDecisionJson(rawText) {
 
 async function requestNextAction(
   baseUrl,
-  sessionPath,
   sessionId,
   password,
   goal,
   snapshot,
-  history,
-  model
+  history
 ) {
-  const sendMessage = async (retryHint = "") => {
+  const encodedId = encodeURIComponent(sessionId);
+
+  const sendPrompt = async (retryHint = "") => {
     const promptText = buildPlannerPrompt(goal, snapshot, history, retryHint);
-    const body = {
-      parts: [
-        {
-          type: "text",
-          text: promptText
-        }
-      ]
-    };
-    if (model && model.providerID && model.modelID) {
-      body.model = {
-        providerID: model.providerID,
-        modelID: model.modelID
-      };
+
+    let seenIds = new Set();
+    let prevCount = 0;
+    try {
+      const existingRes = await opencodeFetch(
+        baseUrl,
+        `/api/session/${encodedId}/message`,
+        password,
+        { method: "GET" }
+      );
+      const existingList = getMessageList(existingRes);
+      prevCount = existingList.length;
+      seenIds = new Set(existingList.map(getMessageId).filter(Boolean));
+    } catch {
+      seenIds = new Set();
+      prevCount = 0;
     }
 
-    const data = await opencodeFetch(
+    const promptRes = await opencodeFetch(
       baseUrl,
-      `${sessionPath}/${encodeURIComponent(sessionId)}/message`,
+      `/api/session/${encodedId}/prompt`,
       password,
       {
         method: "POST",
-        body: JSON.stringify(body)
+        body: JSON.stringify({ text: promptText })
       }
     );
-    const rawText = extractAssistantText(data);
+
+    const directText = extractAssistantText(promptRes);
+    const rawText = directText
+      ? directText
+      : await pollForAssistantReply(baseUrl, sessionId, password, seenIds, prevCount, 30000);
+
     return parseDecisionJson(rawText);
   };
 
   try {
-    return await sendMessage();
+    return await sendPrompt();
   } catch (firstErr) {
+    if (!isRunning) {
+      throw firstErr;
+    }
     sendLogToPanel(
       `Invalid planner JSON (${firstErr.message}). Retrying once with formatting hint...`,
       "error"
     );
     try {
-      return await sendMessage(
+      return await sendPrompt(
         'Your previous reply was not valid action JSON. Return ONLY one raw JSON object with "action" set to one of: click, type, scroll, navigate, done.'
       );
     } catch (retryErr) {
@@ -348,21 +472,39 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
 }
 
 async function createSession(baseUrl, password) {
+  const res = await opencodeFetch(baseUrl, "/api/session", password, {
+    method: "POST",
+    body: JSON.stringify({ title: "Browser Agent" })
+  });
+  const sessionId = (res && res.data && res.data.id) || (res && res.id);
+  if (!sessionId) {
+    const raw = JSON.stringify(res).slice(0, 200);
+    throw new Error(`OpenCode /api/session response missing session id: ${raw}`);
+  }
+  return sessionId;
+}
+
+async function setSessionModel(baseUrl, sessionId, password, model) {
+  if (!model || !model.providerID || !model.modelID) {
+    return;
+  }
   try {
-    const sessionData = await opencodeFetch(baseUrl, "/session", password, {
-      method: "POST",
-      body: JSON.stringify({})
-    });
-    return { sessionPath: "/session", sessionData };
+    await opencodeFetch(
+      baseUrl,
+      `/api/session/${encodeURIComponent(sessionId)}/model`,
+      password,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          providerID: model.providerID,
+          modelID: model.modelID
+        })
+      }
+    );
   } catch (err) {
-    if (!isFallbackError(err)) {
-      throw err;
-    }
-    const sessionData = await opencodeFetch(baseUrl, "/api/session", password, {
-      method: "POST",
-      body: JSON.stringify({})
-    });
-    return { sessionPath: "/api/session", sessionData };
+    const msg = err && err.message ? err.message : String(err);
+    console.warn("Non-fatal error setting session model:", msg);
+    sendLogToPanel(`Warning: Could not set session model (${msg}). Continuing...`, "error");
   }
 }
 
@@ -376,19 +518,12 @@ async function runAgentLoop(tabId, goal, baseUrl, password, model) {
       sendLogToPanel(`Using model: ${model.providerID}/${model.modelID}`);
     }
     sendLogToPanel(`Creating OpenCode session at ${normalizeBaseUrl(baseUrl)}...`);
-    const { sessionPath, sessionData } = await createSession(baseUrl, password);
-    const sessionId =
-      sessionData &&
-      (sessionData.id ||
-        sessionData.sessionID ||
-        (sessionData.session && sessionData.session.id));
-    if (!sessionId) {
-      const raw = JSON.stringify(sessionData).slice(0, 200);
-      throw new Error(`OpenCode ${sessionPath} response missing session id: ${raw}`);
-    }
+    const sessionId = await createSession(baseUrl, password);
 
     currentSessionId = sessionId;
-    sendLogToPanel(`Session ready (${sessionPath}): ${currentSessionId}`, "ok");
+    sendLogToPanel(`Session ready (/api/session): ${currentSessionId}`, "ok");
+
+    await setSessionModel(baseUrl, currentSessionId, password, model);
 
     for (let step = 1; step <= MAX_STEPS && isRunning; step += 1) {
       const scanRes = await chrome.tabs.sendMessage(tabId, { type: "SCAN_PAGE" });
@@ -402,13 +537,11 @@ async function runAgentLoop(tabId, goal, baseUrl, password, model) {
 
       const decision = await requestNextAction(
         baseUrl,
-        sessionPath,
         currentSessionId,
         password,
         goal,
         scanRes.report,
-        history,
-        model
+        history
       );
       if (!isRunning) break;
 
